@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.3-board-only';
+const BUILD_VERSION = 'v6.5.2-long-cells';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '18', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '22', video_brain: '3' };
 
 async function callGeminiText(env, parts) {
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
@@ -360,6 +360,7 @@ const BOARD_BLOCK_SCHEMA = {
     text: { type: 'STRING' },
     say: { type: 'STRING' },
     say2: { type: 'STRING' },
+    row_say: { type: 'ARRAY', items: { type: 'STRING' } },
     formula: { type: 'STRING' },
     items: { type: 'ARRAY', items: BOARD_ITEM_SCHEMA },
     table: { type: 'OBJECT', properties: { headers: { type: 'ARRAY', items: { type: 'STRING' } }, rows: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'STRING' } } } } },
@@ -569,6 +570,56 @@ async function recordAiHealth(env, ok, status, errText) {
     await env.QUIZ_KV.put('ai_health', JSON.stringify({ t: Date.now(), state: c.state, reason: c.reason, status: status || 0 }), { expirationTtl: 3600 });
   } catch (_) {}
 }
+
+
+// ---- v6.4: one spoken line per TABLE ROW --------------------------------
+// Before, a whole table had a single optional `say2` beat, so the model skipped most cells and the app
+// revealed the rows at a fixed pace unrelated to what was being said. Now every table row has its own
+// spoken line (`row_say`), becomes its own narration beat, and the app shows each row exactly while
+// that line is spoken.
+const TABLE_ROW_SAY_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    tables: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: { id: { type: 'STRING' }, row_say: { type: 'ARRAY', items: { type: 'STRING' } } },
+        required: ['id', 'row_say']
+      }
+    }
+  },
+  required: ['tables']
+};
+
+function cleanSayText(v, n) {
+  return String(v == null ? '' : v).replace(/¶/g, ' ').replace(/\[\[|\]\]/g, '').replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
+}
+
+// The rows of a board table exactly as the sanitiser below keeps them (max 14 rows x 6 cols, empty rows dropped),
+// so the number of spoken lines always equals the number of rows the app will draw.
+function boardTableRows(tb) {
+  const g = tb && Array.isArray(tb.rows) ? tb.rows : [];
+  return g.slice(0, 14).map((r) => (Array.isArray(r) ? r.slice(0, 6).map((c) => cleanSayText(c, 420)) : [])).filter((r) => r.length);
+}
+
+// Spoken line for one row built straight from its cells. Used only when the model gave no usable row_say
+// (and the repair call failed), so every cell of the row is still read and nothing is skipped.
+function tableRowSayFallback(headers, row) {
+  const hs = Array.isArray(headers) ? headers : [];
+  const name = cleanSayText(row[0], 160);
+  const bits = [];
+  for (let c = 1; c < row.length; c++) {
+    const v = cleanSayText(row[c], 400);
+    if (!v) continue;
+    const h = cleanSayText(hs[c], 80);
+    bits.push((h ? h + ': ' : '') + v);
+  }
+  const line = [name, bits.join('. ')].filter(Boolean).join('. ');
+  return line || 'ننتقل للصف التالي';
+}
+
+const rowSayIsUsable = (t) => typeof t === 'string' && cleanSayText(t, 900).length >= 12;
 
 async function callGemini(env, parts, extraConfig) {
   const urlFor = (m) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
@@ -1094,21 +1145,29 @@ export default {
           ? 'نطاق هذا الفيديو: العملي فقط. اشرح كل مسألة ومثال محلول وقانون وجدول حسابي موجود في المصدر خطوة بخطوة بترتيب (question ثم table ثم formula ثم steps ثم جدول النتيجة)، وجداول fill للمطلوب إكماله. لا تشرح النظري المجرد إلا بجملة تمهيد قصيرة لكل مسألة. '
           : '';
         const hasTarget = Number.isFinite(parseInt(body.scene_target, 10));
+        // v6.5: the scene count is a CEILING driven by topics, not a quota driven by page count. Related material
+        // (e.g. bank types + what each does + why they matter) is told to live in ONE scene so the finished video
+        // does not feel chopped into small clips.
         const countRule = hasTarget && partTotal === 1
-          ? ('اكتب حوالي ' + Math.max(3, sceneTarget) + ' مشاهد، كل مشهد طويل وعميق (لا مشاهد قصيرة).')
+          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد؛ لو المواضيع أقل فاكتب أقل ولا تقطّع موضوعًا لتبلغ هذا العدد.')
           : partTotal > 1
-          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب ' + Math.max(2, sceneTarget) + ' مشاهد لهذه الدفعة فقط، كل مشهد طويل وعميق (لا مشاهد قصيرة).')
-          : 'اجعل عدد المشاهد من 5 إلى 14 حسب حجم المحتوى، كل مشهد طويل وعميق ويغطي قسمًا كاملًا أو فكرة كاملة (لا مشاهد قصيرة ولا تقطيع زائد).';
+          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، بحد أقصى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها؛ لو أقل فاكتب أقل.')
+          : 'اجعل عدد المشاهد حسب عدد المواضيع الكبرى (غالبًا من 4 إلى 10) ولا تقطّع الموضوع الواحد.';
+        const groupRule = 'قاعدة الترتيب (أهم من أي قاعدة دمج): المشاهد تمشي بنفس ترتيب المصدر بالضبط من أول الملف لآخره؛ ممنوع تقديم أو تأخير أي قسم، ولا تنتقل لمحاضرة أو قسم جديد قبل ما تنهي كل ما في السابق له. الدمج للأقسام المتجاورة في المصدر فقط، وممنوع تجميع أقسام متباعدة في مشهد واحد أو سحب محتوى من مكان بعيد (كمراجعة ختامية في آخر الملف) لإضافته لموضوع سابق؛ المراجعة الختامية إن وُجدت تُشرح في مشاهدها الخاصة في آخر الفيديو. ' +
+          'قاعدة الدمج (مهمة جدًا): اجمع كل ما يخص موضوعًا واحدًا في مشهد واحد حتى لو جاء في صفحات أو أقسام متتالية — مثل أنواع البنوك مع وظيفة كل نوع وأهميتها، أو النظرية مع مقارنتها ونقاط الامتحان — ولا تقسّم الموضوع الواحد على مشهدين إلا إذا زاد عن 8 لوحات. ' +
+          'المشهد الواحد حكاية متصلة: اربط بين لوحاته بجمل شفوية قصيرة داخل say مثل «وبعد كده نشوف…» و«طيب إيه الفرق بينهم؟» و«وده بيوصلنا لـ…». ' +
+          'لا تكتب جملة افتتاح ولا ختام للمشهد نفسه، ولا تنطق «أولاً/ثانياً» ولا اسم المشهد في say، لأن الافتتاح والربط بين المشاهد يُضافان تلقائيًا. ' +
+          'إن جمع المشهد أكثر من 4 لوحات فيجوز أن يتجاوز السرد الحد الأعلى للكلمات بما يلزم لشرح كل لوحة كاملة. ';
         const prompt =
           'أنت أستاذ جامعي عربي مصري الأسلوب تسجّل حصة بالفيديو على سبورة بنفس تصميم ملفات JustM المرتبة: عناوين، صناديق تعريف ملوّنة، نقاط مرقّمة بشرح، جداول، قوانين، وخطوات حل. ' +
           'القاعدة الذهبية: لو الطالب شغّل الفيديو بدون صوت لازم يفهم المحاضرة كلها من المكتوب على السبورة. فاكتب على السبورة المعلومة نفسها كاملة (التعريف بنصه، كل نقطة بعنوان وشرح، الأرقام، القوانين، الجداول)، لا عنوانها أو كلمة واحدة عنها. أما صوتك (حقول say) فيشرح ويضيف الأسباب والتشبيهات والأمثلة فوق المكتوب ولا يكرره حرفيًا. ' +
           'ممنوع التلخيص: لا تُسقط تعريفًا ولا نقطة ولا قانونًا ولا رقمًا ولا خطوة من المصدر، ولا تخترع معلومة أو رقمًا ليس في المصدر، وحافظ على مصطلحات الملف وترتيبه. إن كان شيء غير واضح في المصدر فقل ذلك بدل التخمين. ' +
-          'شكل الإخراج: JSON فيه title (عنوان الشرح) وscenes. كل مشهد = قسم أو فكرة من المحاضرة، وفيه section_label ("أولاً" ثم "ثانياً" ثم "ثالثاً"...) وtitle (اسم القسم كما في الملف) وboard: من 3 إلى 6 لوحات بترتيب تدريس المدرّس، تُكتب على الشاشة لوحة لوحة بينما يشرح. ' +
-          countRule + ' ' + lenRule + ' ' + focusRule +
+          'شكل الإخراج: JSON فيه title (عنوان الشرح) وscenes. كل مشهد = قسم أو فكرة من المحاضرة، وفيه section_label ("أولاً" ثم "ثانياً" ثم "ثالثاً"...) وtitle (اسم القسم كما في الملف) وboard: من 3 إلى 8 لوحات بترتيب تدريس المدرّس، تُكتب على الشاشة لوحة لوحة بينما يشرح. ' +
+          countRule + ' ' + groupRule + lenRule + ' ' + focusRule +
           'أنواع اللوحات (type): definition (تعريف)، info (معلومة)، warning (تنبيه أو عيوب أو أخطاء شائعة)، example (مثال أو فوائد أو نتائج)، note (ملاحظة)، summary (أهداف أو استخدامات أو خلاصة)، question (نص مسألة)، steps (خطوات حل)، flow (مخطط خطوات أو مراحل بأسهم من 3 إلى 6 عقد)، formula (قانون)، table (جدول)، fill (جدول ناقص يُكمَّل خلية خلية). نوّع اللوحات ولا تكرر نفس النوع في كل المشهد. ' +
           'كل لوحة: title عنوان قصير يتضمن العدد إن وُجد (مثل: استخدامات جداول الحياة (3 استخدامات))، وicon رمز تعبيري واحد مناسب، وbadge اختياري ("مهم" أو "مهم جداً" أو "مهم للامتحان") لما يتوقع أن يأتي في الامتحان، وsay (إجباري) ما يقوله المدرّس عند ظهور اللوحة من 30 إلى 80 كلمة. ' +
           'لأنواع الصناديق (definition وinfo وwarning وexample وnote وsummary وquestion وsteps وflow): التعريف يُكتب كاملًا في text مع الكلمة المهمة بين [[ ]]، ومعه items لو فيه نقاط. كل item فيه icon (رمز تعبيري)، وlabel (عنوان النقطة من 2 إلى 8 كلمات)، وtext (شرح من سطر أو سطرين من المصدر — إجباري ولا يُترك فارغًا إلا في steps وflow)، وsay (إجباري: ما يقوله المدرّس عن النقطة من 25 إلى 70 كلمة، يزيد على المكتوب ولا يكرره). حتى 7 نقاط في اللوحة. ' +
-          'الجداول: table {headers,rows} حتى 10 صفوف و5 أعمدة (العمود الأول اسم العنصر، ضع [[ ]] على خلية أو اثنتين مهمتين) مع say2 (إجباري) يشرح الجدول صفًا صفًا من 50 إلى 130 كلمة. القانون: formula بنص القانون ومعه title باسمه، ثم لوحة table تشرح كل رمز. ' +
+          'الجداول: table {headers,rows} حتى 10 صفوف و5 أعمدة (العمود الأول اسم العنصر، ضع [[ ]] على خلية أو اثنتين مهمتين) ولوحة الجدول نفسها يكون say فيها مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا الجدول وكم صفًا فيه. ثم حقل row_say (إجباري): مصفوفة نصوص بنفس عدد الصفوف وبنفس الترتيب بالضبط، وكل عنصر هو ما يقوله المدرّس عن هذا الصف وحده (من 20 إلى 45 كلمة): يبدأ باسم العنصر في العمود الأول ثم يشرح كل خلية في الصف بالترتيب بكلام طبيعي، فلا يقفز فوق أي خلية ولا يكتفي بذكر الأسماء ولا يكرر الصف السابق، ولا يكتب جملًا عامة مثل «نراجع الجدول بالتفصيل». لا تكتب say2 للجداول العادية، وشرح صفوف الجداول لا يُحسب ضمن حد كلمات المشهد. القانون: formula بنص القانون ومعه title باسمه، ثم لوحة table تشرح كل رمز. ' +
           'جدول يطلب المصدر إكماله أو يُحسب خانة خانة (مثل جدول الحياة): استخدم type="fill" مع fill: headers، وrows_before الجدول كما أُعطي والمجهول فيه "....", وrows_final الجدول بعد الإكمال كاملًا (حتى 12 صفًا)، وsteps لكل عمود مجهول {col رقم العمود من 0, label, formula, cells: معادلات رقمية لكل صف بنفس الترتيب مثل 76291 = 76718 − 427، وتُترك الخانة المعطاة أصلًا فارغة}، وsay يقدّم الجدول وsay2 يشرح ترتيب الإكمال. ' +
           'المسائل الحسابية بترتيب ملفات JustM: (1) question نص المسألة بالمعطيات والمطلوب، (2) table جدول المعطيات، (3) formula القانون، (4) steps خطوات الحل: كل item فيه label اسم ما نحسبه، وeq المعادلة بالأرقام فقط (أرقام ورموز + − × ÷ = بدون حروف عربية، مثل 2,000 = 1,000 + 1,000)، وsay تشرح بتفصيل، (5) table جدول النتيجة والقرار النهائي. لو المصدر يعرض الحل فقط فأعد بناء السؤال والمعطيات من أرقام الحل كأنك المدرّس دون أي رقم غير موجود في المصدر. راجع كل عملية حسابية مرتين وصحّح أي رقم لا يطابق المصدر. ' +
           'يجوز في بداية قسم كبير مشهد قصير فيه لوحة flow تعرض المراحل بأسهم، وبعده مشاهد تكتب مضمون كل مرحلة. ' +
@@ -1202,6 +1261,48 @@ export default {
           }
         }
 
+
+        // ---- v6.4: make sure every table row has its own spoken line (one batched repair call, only when needed) ----
+        try {
+          const needFix = [];
+          rawScenes.forEach((sc, si) => {
+            const bd = sc && Array.isArray(sc.board) ? sc.board : [];
+            bd.forEach((blk, bi) => {
+              if (!blk || typeof blk !== 'object' || String(blk.type || '').toLowerCase() !== 'table') return;
+              const tbRows = boardTableRows(blk.table);
+              if (!tbRows.length) return;
+              const rs = Array.isArray(blk.row_say) ? blk.row_say : [];
+              let ok = true;
+              for (let r = 0; r < tbRows.length; r++) { if (!rowSayIsUsable(rs[r])) { ok = false; break; } }
+              if (!ok) needFix.push({ id: si + '_' + bi, blk, headers: Array.isArray(blk.table.headers) ? blk.table.headers.slice(0, 6).map((h) => cleanSayText(h, 80)) : [], rows: tbRows, scene: String(sc.title || '') });
+            });
+          });
+          const batch = needFix.slice(0, 8);
+          if (batch.length) {
+            const fixPrompt =
+              'أنت أستاذ جامعي مصري تشرح جداول على السبورة بصوتك. لكل جدول أدناه اكتب مصفوفة row_say بنفس عدد صفوفه وبنفس الترتيب، ' +
+              'كل عنصر (من 20 إلى 45 كلمة) هو ما تقوله عن هذا الصف وحده: ابدأ باسم العنصر في العمود الأول ثم اشرح كل خلية في الصف بالترتيب بكلام طبيعي. ' +
+              'لا تقفز فوق أي خلية، ولا تكتفِ بذكر الأسماء، ولا تضف معلومة ليست في الجدول، ولا تكتب جملة عامة مثل «نراجع الجدول». نص عادي بدون markdown. ' +
+              'أخرج JSON فقط بالشكل {"tables":[{"id":"...","row_say":["...","..."]}]}.\n\n' +
+              batch.map((t) => 'id: ' + t.id + '\nالمشهد: ' + t.scene + '\nالأعمدة: ' + t.headers.join(' | ') + '\n' +
+                t.rows.map((r, ri) => (ri + 1) + ') ' + r.map((c) => cleanSayText(c, 420)).join(' | ')).join('\n')).join('\n\n');
+            const fixed = await callGemini(env, [{ text: fixPrompt }], {
+              maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: TABLE_ROW_SAY_SCHEMA, temperature: 0.2
+            });
+            const byId = {};
+            (fixed && Array.isArray(fixed.tables) ? fixed.tables : []).forEach((t) => { if (t && t.id && Array.isArray(t.row_say)) byId[String(t.id)] = t.row_say; });
+            batch.forEach((t) => {
+              const got = byId[t.id];
+              if (!got) return;
+              const merged = t.rows.map((_, r) => {
+                const old = Array.isArray(t.blk.row_say) ? t.blk.row_say[r] : '';
+                return rowSayIsUsable(old) ? old : got[r];
+              });
+              t.blk.row_say = merged;
+            });
+          }
+        } catch (_repairErr) { /* the deterministic per-row fallback below still reads every cell */ }
+
         result.scenes = rawScenes.slice(0, 30).map((x, i) => {
           x = x && typeof x === 'object' ? x : {};
           const title = clean(x.title || ('النقطة ' + (i + 1)));
@@ -1240,7 +1341,7 @@ export default {
           const bico = (v) => { const t = String(v == null ? '' : v).replace(/[\u0000-\u001f<>*#`\[\]]/g, '').trim(); const a = Array.from(t).slice(0, 3).join(''); return /[A-Za-z0-9\u0600-\u06FF]/.test(a) ? '' : a; };
           const bk = (v, n) => String(v == null ? '' : v).replace(/¶/g, ' ').replace(/\[\[|\]\]/g, '').replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
           const bkh = (v, n) => String(v == null ? '' : v).replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
-          const grid = (g, maxR, maxC) => (Array.isArray(g) ? g : []).slice(0, maxR).map((r) => (Array.isArray(r) ? r.slice(0, maxC).map((c) => bkh(c, 200)) : [])).filter((r) => r.length);
+          const grid = (g, maxR, maxC) => (Array.isArray(g) ? g : []).slice(0, maxR).map((r) => (Array.isArray(r) ? r.slice(0, maxC).map((c) => bkh(c, 420)) : [])).filter((r) => r.length);
           let board = [];
           let boardNarration = '';
           if (Array.isArray(x.board) && x.board.length) {
@@ -1288,7 +1389,12 @@ export default {
               parts.push(blk.say);
               if (blk.items && blk.items.length) {
                 blk.items.forEach((it) => { it.say = it.say || bk((it.label ? it.label + ': ' : '') + (it.text || it.eq), 500); parts.push(it.say); });
-              } else if (blk.table || blk.fill) {
+              } else if (blk.table) {
+                // v6.4: one beat per table row (the app reveals each row while its line is spoken)
+                const rsIn = Array.isArray(b0.row_say) ? b0.row_say : [];
+                blk.row_say = blk.table.rows.map((r, ri) => (rowSayIsUsable(rsIn[ri]) ? bk(rsIn[ri], 700) : '') || tableRowSayFallback(blk.table.headers, r));
+                blk.row_say.forEach((t) => parts.push(t));
+              } else if (blk.fill) {
                 blk.say2 = bk(b0.say2, 1200) || 'ونراجع بيانات الجدول بالتفصيل.';
                 parts.push(blk.say2);
               }
@@ -1296,7 +1402,7 @@ export default {
             }).filter((b) => b.title || b.text || b.formula || b.table || b.fill || (b.items && b.items.length));
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
-            board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table || b.fill) beats.push(b.say2); });
+            board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table && b.row_say && b.row_say.length) b.row_say.forEach((t) => beats.push(t)); else if (b.table || b.fill) beats.push(b.say2); });
             boardNarration = beats.join(' ¶ ');
           }
           let diagram = null;
