@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.6.1-six-columns';
+const BUILD_VERSION = 'v6.7-voice-sync';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '24', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '25', video_brain: '3' };
 
 async function callGeminiText(env, parts) {
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
@@ -1169,6 +1169,12 @@ export default {
           'فقرة «بالبلدي» تُكتب في سطر قصير (حتى 25 كلمة) وتُحكى كاملة في say. ' +
           'وصوتك في say: لو اللوحة فيها text فاشرح كل جملة فيه ولا تلخّصها في سطر، وبما لا يقل عن نصف عدد كلمات الـ text، وأضف السبب أو مثالًا أو تشبيهًا. ' +
           'ولا تكتب لوحتين بنفس العنوان أو نفس النص. ';
+        // v6.7: the narrator used to announce a list ("the stages are six...") or list items out loud while the board showed only a
+        // one-line summary, and to say the items long before they were written. Everything said must be on the board at that moment.
+        const listRule = 'قاعدة المكتوب والمنطوق (مهمة جدًا): أي تعداد في المصدر (مراحل، خطوات، أنواع، عيوب، شروط، وظائف...) يُكتب على السبورة كاملًا: كـ items لكل عنصر منها label وtext وsay، أو كلوحة flow لو مراحل متسلسلة من 3 إلى 6 (مثل مراحل تطور النقود: كل مرحلة عقدة). ' +
+          'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
+          'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
+          'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ';
         const groupRule = 'قاعدة الترتيب (أهم من أي قاعدة دمج): المشاهد تمشي بنفس ترتيب المصدر بالضبط من أول الملف لآخره؛ ممنوع تقديم أو تأخير أي قسم، ولا تنتقل لمحاضرة أو قسم جديد قبل ما تنهي كل ما في السابق له. الدمج للأقسام المتجاورة في المصدر فقط، وممنوع تجميع أقسام متباعدة في مشهد واحد أو سحب محتوى من مكان بعيد (كمراجعة ختامية في آخر الملف) لإضافته لموضوع سابق؛ المراجعة الختامية إن وُجدت تُشرح في مشاهدها الخاصة في آخر الفيديو. ' +
           'قاعدة الدمج (مهمة جدًا): اجمع كل ما يخص موضوعًا واحدًا في مشهد واحد حتى لو جاء في صفحات أو أقسام متتالية — مثل أنواع البنوك مع وظيفة كل نوع وأهميتها، أو النظرية مع مقارنتها ونقاط الامتحان — ولا تقسّم الموضوع الواحد على مشهدين إلا إذا زاد عن 8 لوحات. ' +
           'المشهد الواحد حكاية متصلة: اربط بين لوحاته بجمل شفوية قصيرة داخل say مثل «وبعد كده نشوف…» و«طيب إيه الفرق بينهم؟» و«وده بيوصلنا لـ…». ' +
@@ -1179,7 +1185,7 @@ export default {
           'القاعدة الذهبية: لو الطالب شغّل الفيديو بدون صوت لازم يفهم المحاضرة كلها من المكتوب على السبورة. فاكتب على السبورة المعلومة نفسها كاملة (التعريف بنصه، كل نقطة بعنوان وشرح، الأرقام، القوانين، الجداول)، لا عنوانها أو كلمة واحدة عنها. أما صوتك (حقول say) فيشرح ويضيف الأسباب والتشبيهات والأمثلة فوق المكتوب ولا يكرره حرفيًا. ' +
           'ممنوع التلخيص: لا تُسقط تعريفًا ولا نقطة ولا قانونًا ولا رقمًا ولا خطوة من المصدر، ولا تخترع معلومة أو رقمًا ليس في المصدر، وحافظ على مصطلحات الملف وترتيبه. إن كان شيء غير واضح في المصدر فقل ذلك بدل التخمين. ' +
           'شكل الإخراج: JSON فيه title (عنوان الشرح) وscenes. كل مشهد = قسم أو فكرة من المحاضرة، وفيه section_label ("أولاً" ثم "ثانياً" ثم "ثالثاً"...) وtitle (اسم القسم كما في الملف) وboard: من 3 إلى 8 لوحات بترتيب تدريس المدرّس، تُكتب على الشاشة لوحة لوحة بينما يشرح. ' +
-          countRule + ' ' + groupRule + theoryRule + lenRule + ' ' + focusRule +
+          countRule + ' ' + groupRule + theoryRule + listRule + lenRule + ' ' + focusRule +
           'أنواع اللوحات (type): definition (تعريف)، info (معلومة)، warning (تنبيه أو عيوب أو أخطاء شائعة)، example (مثال أو فوائد أو نتائج)، note (ملاحظة)، summary (أهداف أو استخدامات أو خلاصة)، question (نص مسألة)، steps (خطوات حل)، flow (مخطط خطوات أو مراحل بأسهم من 3 إلى 6 عقد)، formula (قانون)، table (جدول)، fill (جدول ناقص يُكمَّل خلية خلية). نوّع اللوحات ولا تكرر نفس النوع في كل المشهد. ' +
           'كل لوحة: title عنوان قصير يتضمن العدد إن وُجد (مثل: استخدامات جداول الحياة (3 استخدامات))، وicon رمز تعبيري واحد مناسب، وbadge اختياري ("مهم" أو "مهم جداً" أو "مهم للامتحان") لما يتوقع أن يأتي في الامتحان، وsay (إجباري) ما يقوله المدرّس عند ظهور اللوحة من 30 إلى 80 كلمة. ' +
           'لأنواع الصناديق (definition وinfo وwarning وexample وnote وsummary وquestion وsteps وflow): التعريف يُكتب كاملًا في text مع الكلمة المهمة بين [[ ]]، ومعه items لو فيه نقاط. كل item فيه icon (رمز تعبيري)، وlabel (عنوان النقطة من 2 إلى 8 كلمات)، وtext (شرح من سطر أو سطرين من المصدر — إجباري ولا يُترك فارغًا إلا في steps وflow)، وsay (إجباري: ما يقوله المدرّس عن النقطة من 25 إلى 70 كلمة، يزيد على المكتوب ولا يكرره). حتى 7 نقاط في اللوحة. ' +
@@ -1509,8 +1515,13 @@ export default {
         if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY غير مضبوط في Worker' }, 503);
 
         const ttsUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent';
+        // v6.7: ask for a natural Egyptian (Cairo) accent instead of formal Modern Standard Arabic.
+        // The client can send dialect:false to turn this off if the direction is ever read aloud.
+        const spokenText = body.dialect === false
+          ? narration
+          : 'Say in a warm, relaxed Egyptian Arabic (Cairo) accent, like a friendly Egyptian university teacher talking to students, not formal Modern Standard Arabic:\n\n' + narration;
         const ttsBody = JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: narration, speech_metadata: { style } }] }],
+          contents: [{ role: 'user', parts: [{ text: spokenText, speech_metadata: { style } }] }],
           generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice } } }
         });
         let ttsRes = null;
