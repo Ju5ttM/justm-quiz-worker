@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.15-one-page-summary';
+const BUILD_VERSION = 'v6.16-egyptian-voice';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -955,7 +955,7 @@ export default {
         return jsonResponse({ videos: Array.isArray(list) ? list : [] });
       }
 
-      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'video_tts', 'video_rewrite_scene', 'video_publish', 'video_unpublish', 'design_summary'];
+      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'video_tts', 'video_voices', 'video_rewrite_scene', 'video_publish', 'video_unpublish', 'design_summary'];
       if (OWNER_ONLY_MODES.includes(mode)) {
         // FIX: these four used to run with no check at all. Now the Worker
         // verifies the caller's Firebase ID token itself and requires the
@@ -1674,12 +1674,20 @@ export default {
         return jsonResponse({ beats: outBeats });
       }
 
+      // ---- Egyptian voices from Gemini's Extended Voice Library ----
+      if (mode === 'video_voices') {
+        const vr = await geminiFetch(env, `${GEMINI_FILES_BASE}/v1beta/voices?language_code=ar-EG&page_size=100`, { method: 'GET', headers: {} }, true);
+        if (!vr.ok) return jsonResponse({ voices: [], error: 'تعذّر تحميل الأصوات (' + vr.status + ')' });
+        const vd = await vr.json();
+        return jsonResponse({ voices: (vd.voices || []).map((v) => ({ id: String(v.id || ''), name: String(v.display_name || v.displayName || v.id || ''), gender: String(v.gender || '') })).filter((v) => v.id) });
+      }
+
       // ---- AI video narration audio: real Gemini TTS WAV -----------------
       // Generates one Arabic WAV from the final narration. The browser then
       // combines this audio track with the visual canvas recording.
       if (mode === 'video_tts') {
         const narration = String(body.narration || '').trim().slice(0, 14000);
-        const voice = String(body.voice || 'Kore').trim().slice(0, 40);
+        const voice = String(body.voice || 'Kore').trim().slice(0, 120);
         const style = String(body.style || 'clear, warm, patient university teacher').trim().slice(0, 300);
         if (!narration) return jsonResponse({ error: 'نص الشرح الصوتي مطلوب' }, 400);
         if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY غير مضبوط في Worker' }, 503);
@@ -1692,9 +1700,10 @@ export default {
           ? 'Egyptian Arabic accent. Speak only the transcript after the colon, never the instruction itself: ' + fixPronunciation(narration)
           : fixPronunciation(narration);
         const ttsBody = JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: spokenText }] }],
+          // speech_metadata.style is never read aloud (Gemini 3.8 TTS treats `text` as the verbatim transcript).
+          contents: [{ role: 'user', parts: [{ text: spokenText, speech_metadata: { style: 'Egyptian Arabic, Cairo colloquial, friendly teacher' } }] }],
           // v6.13: documented shape. The old { voice } was ignored, so every chunk got a random voice (female then male).
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } }
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: ['Kore', 'Puck', 'Charon', 'Aoede'].includes(voice) ? { prebuiltVoiceConfig: { voiceName: voice } } : { voice } } }
         });
         let ttsRes = null;
         for (let ta = 0; ta < 3; ta++) {
