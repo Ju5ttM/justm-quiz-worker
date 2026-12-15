@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.7-voice-sync';
+const BUILD_VERSION = 'v6.9-regen-point';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '25', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '26', video_brain: '3' };
 
 async function callGeminiText(env, parts) {
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
@@ -614,6 +614,20 @@ function boardTableRows(tb) {
 
 // Spoken line for one row built straight from its cells. Used only when the model gave no usable row_say
 // (and the repair call failed), so every cell of the row is still read and nothing is skipped.
+// v6.8: words the TTS tends to misread (no diacritics). Add more pairs as you notice them.
+const PRONUNCIATION_FIXES = [
+  ['للأثمان', 'لِلأَثمَان'],
+  ['الأثمان', 'الأَثمَان'],
+  ['الائتمان', 'الإئتِمَان'],
+  ['التضخم', 'التَّضَخُّم'],
+  ['الآجلة', 'الآجِلَة']
+];
+function fixPronunciation(t) {
+  let out = String(t || '');
+  for (const [a, b] of PRONUNCIATION_FIXES) out = out.split(a).join(b);
+  return out;
+}
+
 function tableRowSayFallback(headers, row) {
   const hs = Array.isArray(headers) ? headers : [];
   const name = cleanSayText(row[0], 160);
@@ -830,7 +844,7 @@ export default {
         return jsonResponse({ videos: Array.isArray(list) ? list : [] });
       }
 
-      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'video_tts', 'video_publish', 'video_unpublish', 'design_summary'];
+      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'video_tts', 'video_rewrite_scene', 'video_publish', 'video_unpublish', 'design_summary'];
       if (OWNER_ONLY_MODES.includes(mode)) {
         // FIX: these four used to run with no check at all. Now the Worker
         // verifies the caller's Firebase ID token itself and requires the
@@ -1174,7 +1188,8 @@ export default {
         const listRule = 'قاعدة المكتوب والمنطوق (مهمة جدًا): أي تعداد في المصدر (مراحل، خطوات، أنواع، عيوب، شروط، وظائف...) يُكتب على السبورة كاملًا: كـ items لكل عنصر منها label وtext وsay، أو كلوحة flow لو مراحل متسلسلة من 3 إلى 6 (مثل مراحل تطور النقود: كل مرحلة عقدة). ' +
           'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
-          'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ';
+          'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
+          'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ';
         const groupRule = 'قاعدة الترتيب (أهم من أي قاعدة دمج): المشاهد تمشي بنفس ترتيب المصدر بالضبط من أول الملف لآخره؛ ممنوع تقديم أو تأخير أي قسم، ولا تنتقل لمحاضرة أو قسم جديد قبل ما تنهي كل ما في السابق له. الدمج للأقسام المتجاورة في المصدر فقط، وممنوع تجميع أقسام متباعدة في مشهد واحد أو سحب محتوى من مكان بعيد (كمراجعة ختامية في آخر الملف) لإضافته لموضوع سابق؛ المراجعة الختامية إن وُجدت تُشرح في مشاهدها الخاصة في آخر الفيديو. ' +
           'قاعدة الدمج (مهمة جدًا): اجمع كل ما يخص موضوعًا واحدًا في مشهد واحد حتى لو جاء في صفحات أو أقسام متتالية — مثل أنواع البنوك مع وظيفة كل نوع وأهميتها، أو النظرية مع مقارنتها ونقاط الامتحان — ولا تقسّم الموضوع الواحد على مشهدين إلا إذا زاد عن 8 لوحات. ' +
           'المشهد الواحد حكاية متصلة: اربط بين لوحاته بجمل شفوية قصيرة داخل say مثل «وبعد كده نشوف…» و«طيب إيه الفرق بينهم؟» و«وده بيوصلنا لـ…». ' +
@@ -1504,6 +1519,32 @@ export default {
         return jsonResponse(result);
       }
 
+      // ---- v6.9: rewrite ONE scene's spoken lines in Egyptian colloquial (used by the per-point "regenerate" button) ----
+      if (mode === 'video_rewrite_scene') {
+        const beatsIn = Array.isArray(body.beats) ? body.beats.map((b) => String(b || '').replace(/\s+/g, ' ').trim().slice(0, 1500)).filter(Boolean).slice(0, 60) : [];
+        const sceneTitle = String(body.title || '').trim().slice(0, 200);
+        const screenText = String(body.screen || '').trim().slice(0, 6000);
+        if (!beatsIn.length) return jsonResponse({ error: 'لا يوجد نص للشرح' }, 400);
+        const rwPrompt =
+          'أنت مدرس جامعي مصري بيشرح لطلبته في قاعة بالعامية المصرية الطبيعية. معاك شرح مكتوب لنقطة واحدة في فيديو، مقسوم لفقرات، وكل فقرة بتتقال لما حاجة معينة تظهر على السبورة. ' +
+          'أعد كتابة كل فقرة بالعامية المصرية كأنك بتشرحها بكلامك، مش بتقرأها. القواعد: (1) نفس عدد الفقرات ونفس ترتيبها بالضبط. (2) نفس المعنى ونفس الأرقام، ولا تضف معلومة أو رقمًا غير موجود. ' +
+          '(3) ممنوع قراءة المكتوب على السبورة بنصه؛ اشرحه ببساطة ومعاه مثال من الحياة اليومية لما يناسب، ثم اربطه بالمصطلح. (4) المصطلحات العلمية تفضل بالفصحى زي ما هي ومن غير تبديل في المعنى (مثلًا «الأثمان» غير «الائتمان»). ' +
+          '(5) طول كل فقرة قريب من طول الأصلية (±30%). (6) نص عادي من غير markdown ولا رموز، ولا أي تعليمات عن الأداء أو اللهجة. ' +
+          'أخرج JSON فقط بالشكل {"beats":["...","..."]}.\n\n' +
+          'عنوان النقطة: ' + sceneTitle + '\n\nالمكتوب على السبورة (للسياق فقط):\n' + screenText + '\n\nالفقرات الحالية:\n' +
+          beatsIn.map((b, i) => (i + 1) + ') ' + b).join('\n');
+        let rw = null;
+        try {
+          rw = await callGemini(env, [{ text: rwPrompt }], {
+            maxOutputTokens: 12000, responseMimeType: 'application/json', temperature: 0.5,
+            responseSchema: { type: 'OBJECT', properties: { beats: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['beats'] }
+          });
+        } catch (e) { return jsonResponse({ error: 'تعذر إعادة كتابة الشرح مؤقتًا: ' + String(e && e.message || e).slice(0, 200) }, 503); }
+        const outBeats = rw && Array.isArray(rw.beats) ? rw.beats.map((b) => String(b || '').replace(/\[\[|\]\]/g, '').replace(/\s+/g, ' ').trim()) : [];
+        if (outBeats.length !== beatsIn.length || outBeats.some((b) => !b)) return jsonResponse({ error: 'الشرح الجديد رجع بعدد فقرات مختلف، جرّب تاني.' }, 502);
+        return jsonResponse({ beats: outBeats });
+      }
+
       // ---- AI video narration audio: real Gemini TTS WAV -----------------
       // Generates one Arabic WAV from the final narration. The browser then
       // combines this audio track with the visual canvas recording.
@@ -1515,11 +1556,12 @@ export default {
         if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY غير مضبوط في Worker' }, 503);
 
         const ttsUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent';
-        // v6.7: ask for a natural Egyptian (Cairo) accent instead of formal Modern Standard Arabic.
-        // The client can send dialect:false to turn this off if the direction is ever read aloud.
-        const spokenText = body.dialect === false
-          ? narration
-          : 'Say in a warm, relaxed Egyptian Arabic (Cairo) accent, like a friendly Egyptian university teacher talking to students, not formal Modern Standard Arabic:\n\n' + narration;
+        // v6.8: the old English direction ("Say in a warm, relaxed Egyptian Arabic...") was being READ ALOUD at the start of every
+        // TTS chunk. The dialect now comes from the narration text itself (written in Egyptian colloquial), so nothing is prepended.
+        // Send dialect:true from the client only if you want to experiment with a direction line again.
+        const spokenText = body.dialect === true
+          ? 'Egyptian Arabic accent. Speak only the transcript after the colon, never the instruction itself: ' + fixPronunciation(narration)
+          : fixPronunciation(narration);
         const ttsBody = JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: spokenText, speech_metadata: { style } }] }],
           generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice } } }
