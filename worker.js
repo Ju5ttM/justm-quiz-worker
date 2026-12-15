@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.11-multi-key-health';
+const BUILD_VERSION = 'v6.15-one-page-summary';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '26', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '29', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
@@ -261,8 +261,10 @@ const PROMPT_VERSIONS = { video_script: '5', video_explain: '26', video_brain: '
 const GEMINI_KEY_COOLDOWN = {};
 function geminiKeys(env) {
   const out = [];
-  [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3, env.GEMINI_API_KEY_4].forEach((k) => {
-    const v = String(k || '').trim();
+  const names = ['GEMINI_API_KEY'];
+  for (let n = 2; n <= 10; n++) names.push('GEMINI_API_KEY_' + n);
+  names.forEach((nm) => {
+    const v = String((env && env[nm]) || '').trim();
     if (v && out.indexOf(v) < 0) out.push(v);
   });
   return out;
@@ -647,17 +649,77 @@ function boardTableRows(tb) {
 
 // Spoken line for one row built straight from its cells. Used only when the model gave no usable row_say
 // (and the repair call failed), so every cell of the row is still read and nothing is skipped.
+// v6.14: automatic review of the generated board against the source text (spelling, hamza, incomplete definitions, invented facts).
+// The model returns only exact {find, replace} corrections, which are applied to on-screen text (never to the spoken lines, so beat timing stays aligned).
+const REVIEW_SCHEMA = {
+  type: 'OBJECT',
+  properties: { corrections: { type: 'ARRAY', items: { type: 'OBJECT', properties: { find: { type: 'STRING' }, replace: { type: 'STRING' } }, required: ['find', 'replace'] } } },
+  required: ['corrections']
+};
+const REVIEW_SKIP_KEYS = { say: 1, say2: 1, row_say: 1, narration: 1, icon: 1, type: 1, visual_type: 1, kind: 1, badge: 1 };
+function collectBoardStrings(node, out, key) {
+  if (typeof node === 'string') { if (!REVIEW_SKIP_KEYS[key] && node.trim().length >= 3) out.push(node); return; }
+  if (Array.isArray(node)) { node.forEach((n) => collectBoardStrings(n, out, key)); return; }
+  if (node && typeof node === 'object') Object.keys(node).forEach((k) => collectBoardStrings(node[k], out, k));
+}
+function applyCorrections(node, fixes, key) {
+  if (typeof node === 'string') {
+    if (REVIEW_SKIP_KEYS[key]) return node;
+    let v = node;
+    for (const f of fixes) if (v.indexOf(f.find) >= 0) v = v.split(f.find).join(f.replace);
+    return v;
+  }
+  if (Array.isArray(node)) return node.map((n) => applyCorrections(n, fixes, key));
+  if (node && typeof node === 'object') { const o = {}; Object.keys(node).forEach((k) => { o[k] = applyCorrections(node[k], fixes, k); }); return o; }
+  return node;
+}
+async function reviewScenesAgainstSource(env, scenes, sourceText) {
+  const src = String(sourceText || '').trim();
+  if (!src || !Array.isArray(scenes) || !scenes.length) return { scenes, applied: 0 };
+  const strings = [];
+  scenes.forEach((sc, i) => { const arr = []; collectBoardStrings({ title: sc.title, on_screen: sc.on_screen, bullets: sc.bullets, board: sc.board, table: sc.table }, arr, ''); arr.forEach((t) => strings.push('[' + (i + 1) + '] ' + t)); });
+  if (!strings.length) return { scenes, applied: 0 };
+  const prompt =
+    'أنت مراجع لغوي وعلمي دقيق. قارن النص المكتوب على سبورة فيديو تعليمي (القائمة الثانية) بنص المحاضرة الأصلي (القائمة الأولى)، وأخرج التصحيحات الضرورية فقط كأزواج {find, replace}. ' +
+    'ابحث عن: (1) كلمة مكتوبة بحروف خاطئة أو همزة خاطئة أو حرف زائد أو ناقص أو مقلوب (مثل «العياند» بدل «العائد»)، (2) تعريف أو قانون ناقص أو مبتور يخل بالمعنى مقارنة بالمصدر، فكمّله بنص مختصر من المصدر (حتى 45 كلمة) وضع في find النص المبتور كاملًا كما هو، (3) معلومة أو رقم غير موجود في المصدر فصحّحه حسب المصدر. ' +
+    'القواعد: find نص منسوخ حرفيًا من السبورة (كلمة أو عبارة قصيرة تكفي لتحديد الغلط، ولا تقل عن 3 حروف)، وreplace هو الصواب بنفس المصطلحات. لا تغيّر الأسلوب ولا تلخّص ولا تُعيد الصياغة، ولا تضف علامات [[ ]] ولا تحذفها. لو لا يوجد خطأ فأخرج corrections فارغة. أخرج JSON فقط.\n\n' +
+    'نص المحاضرة الأصلي:\n' + src.slice(0, 60000) + '\n\nما هو مكتوب على السبورة:\n' + strings.join('\n').slice(0, 40000);
+  let out = null;
+  try {
+    out = await callGemini(env, [{ text: prompt }], { maxOutputTokens: 8000, responseMimeType: 'application/json', responseSchema: REVIEW_SCHEMA, temperature: 0 });
+  } catch (_) { return { scenes, applied: 0 }; }
+  const fixes = (out && Array.isArray(out.corrections) ? out.corrections : [])
+    .map((c) => ({ find: String((c && c.find) || ''), replace: String((c && c.replace) || '') }))
+    .filter((c) => c.find.length >= 3 && c.find.length <= 600 && c.find !== c.replace && c.replace.trim())
+    .slice(0, 60);
+  if (!fixes.length) return { scenes, applied: 0 };
+  return { scenes: applyCorrections(scenes, fixes, ''), applied: fixes.length };
+}
+
 // v6.8: words the TTS tends to misread (no diacritics). Add more pairs as you notice them.
 const PRONUNCIATION_FIXES = [
   ['للأثمان', 'لِلأَثمَان'],
   ['الأثمان', 'الأَثمَان'],
   ['الائتمان', 'الإئتِمَان'],
   ['التضخم', 'التَّضَخُّم'],
-  ['الآجلة', 'الآجِلَة']
+  ['الآجلة', 'الآجِلَة'],
+  ['الندرة النسبية', 'النُّدرَة النِّسبِيَّة'],
+  ['الندرة', 'النُّدرَة'],
+  ['النسبية', 'النِّسبِيَّة'],
+  ['السيولة', 'السُّيُولَة'],
+  ['العائد', 'العَائِد'],
+  ['عكسية', 'عَكسِيَّة'],
+  ['الادخار', 'الادِّخَار'],
+  ['الاستثمار', 'الاستِثمَار'],
+  ['الفائدة', 'الفَائِدَة'],
+  ['الأصول', 'الأُصُول'],
+  ['المقايضة', 'المُقَايَضَة'],
+  ['الاحتياطي', 'الاحتِيَاطِي']
 ];
 function fixPronunciation(t) {
   let out = String(t || '');
-  for (const [a, b] of PRONUNCIATION_FIXES) out = out.split(a).join(b);
+  const sorted = PRONUNCIATION_FIXES.slice().sort((x, y) => y[0].length - x[0].length);
+  for (const [a, b] of sorted) out = out.split(a).join(b);
   return out;
 }
 
@@ -803,6 +865,22 @@ async function uploadGeneratedVideoToCloudinary(env, request) {
   return jsonResponse({ ok: true, secure_url: eagerUrl || data.secure_url, converted: !!eagerUrl, bytes: file.size, filename });
 }
 
+// One-page summary saved next to a published video (rendered to PDF in the browser).
+function cleanSummary(s) {
+  if (!s || typeof s !== 'object' || !Array.isArray(s.sections)) return null;
+  const str = (v, n) => String(v == null ? '' : v).replace(/[<>]/g, '').trim().slice(0, n || 300);
+  const arr = (a, n) => (Array.isArray(a) ? a : []).slice(0, n).map((v) => str(v)).filter(Boolean);
+  const sections = s.sections.slice(0, 30).map((c) => ({
+    title: str(c && c.title, 160),
+    points: arr(c && c.points, 14),
+    tip: str(c && c.tip),
+    mistake: str(c && c.mistake),
+    q: str(c && c.q),
+    a: str(c && c.a),
+  })).filter((c) => c.title || c.points.length);
+  return sections.length ? { title: str(s.title, 160), sections } : null;
+}
+
 export default {
   async fetch(request, env) {
     if (env && env.GEMINI_MODEL) GEMINI_MODEL = String(env.GEMINI_MODEL).trim();
@@ -907,6 +985,7 @@ export default {
             explain_mode: ['theory', 'intensive', 'comprehensive'].includes(body.explain_mode) ? body.explain_mode : '',
             scenes: Math.max(0, Math.min(60, parseInt(body.scenes, 10) || 0)),
             at: Date.now(),
+            ...(cleanSummary(body.summary) ? { summary: cleanSummary(body.summary) } : {}),
           });
           list = list.slice(0, MAX_PUBLISHED_PER_LECTURE);
         }
@@ -1223,7 +1302,15 @@ export default {
           'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
           'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
-          'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ';
+          'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
+          'قاعدة الدقة (مهمة): كل كلمة تكتبها على السبورة (عناوين، تعريفات، خلايا جداول) تُنسخ من المصدر بحروفها وهمزاتها كما هي، وراجع كل مصطلح اقتصادي أو علمي حرفًا بحرف قبل ما تكتبه (مثل العائد، الائتمان، الأثمان، الندرة النسبية)، وممنوع أي حرف زائد أو ناقص أو مقلوب. ' +
+          'وفي حقول say فقط (مش على السبورة) شكّل بالحركات المصطلحات اللي ممكن تتنطق غلط، مثل: النُّدرة النِّسبيّة، العَائد، السُّيولة. ولا تكتب أي كلمة إنجليزية داخل say؛ اكتب المصطلح الإنجليزي بنطقه العربي أو اذكر معناه العربي بس. ' +
+          'الإضافات التعليمية (مهمة، وتُحسب خارج حد الـ130 كلمة المكتوبة): (1) مثال مصري: في say الخاص بكل تعريف أو بند رئيسي أضف جملة أو جملتين بمثال من الحياة اليومية في مصر (جنيه، سعر، مرتب، بنك، سوق، مصاريف البيت) يوضح الفكرة، دون أرقام غير موجودة في المصدر. ' +
+          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay تشرحه (حتى 30 كلمة)؛ لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
+          '(3) غلطة شائعة: في آخر كل مشهد مهم أضف لوحة type=\"warning\" عنوانها «غلطة شائعة في الامتحان» وbadge «مهم للامتحان» وtext سطر أو سطرين (حتى 25 كلمة) عن خلط شائع بين مفهومين أو شرط ينساه الطالب، مبنية على ما في المصدر فقط. ' +
+          '(4) سؤال سريع: في آخر المشهد أضف لوحة type=\"question\" عنوانها «سؤال سريع» وtext سؤال واحد قصير من المصدر، ومعها items فيها عنصر واحد label «الإجابة» وtext الإجابة المختصرة من المصدر، وsay اللوحة تقول «فكّر ثانية.. وتعالى نشوف الإجابة» وsay العنصر يقول الإجابة ويشرحها. ' +
+          'لوحات (2) و(3) و(4) زيادة على الحد الأقصى للوحات المشهد ولا تُحسب منه. ' +
+          'تجاهل (2) و(3) و(4) لو المشهد مقدمة أو مراجعة قصيرة أو ما فيه محتوى يستحق. ';
         const groupRule = 'قاعدة الترتيب (أهم من أي قاعدة دمج): المشاهد تمشي بنفس ترتيب المصدر بالضبط من أول الملف لآخره؛ ممنوع تقديم أو تأخير أي قسم، ولا تنتقل لمحاضرة أو قسم جديد قبل ما تنهي كل ما في السابق له. الدمج للأقسام المتجاورة في المصدر فقط، وممنوع تجميع أقسام متباعدة في مشهد واحد أو سحب محتوى من مكان بعيد (كمراجعة ختامية في آخر الملف) لإضافته لموضوع سابق؛ المراجعة الختامية إن وُجدت تُشرح في مشاهدها الخاصة في آخر الفيديو. ' +
           'قاعدة الدمج (مهمة جدًا): اجمع كل ما يخص موضوعًا واحدًا في مشهد واحد حتى لو جاء في صفحات أو أقسام متتالية — مثل أنواع البنوك مع وظيفة كل نوع وأهميتها، أو النظرية مع مقارنتها ونقاط الامتحان — ولا تقسّم الموضوع الواحد على مشهدين إلا إذا زاد عن 8 لوحات. ' +
           'المشهد الواحد حكاية متصلة: اربط بين لوحاته بجمل شفوية قصيرة داخل say مثل «وبعد كده نشوف…» و«طيب إيه الفرق بينهم؟» و«وده بيوصلنا لـ…». ' +
@@ -1417,7 +1504,7 @@ export default {
           let boardNarration = '';
           if (Array.isArray(x.board) && x.board.length) {
             const parts = [];
-            board = x.board.slice(0, 8).map((b0) => {
+            board = x.board.slice(0, 11).map((b0) => {
               b0 = b0 && typeof b0 === 'object' ? b0 : {};
               let type = String(b0.type || 'info').toLowerCase();
               const blk = { type, ...(bico(b0.icon) ? { icon: bico(b0.icon) } : {}), title: bkh(b0.title, 160), badge: /جد/.test(String(b0.badge || '')) ? 'مهم جداً' : (/امتحان/.test(String(b0.badge || '')) ? 'مهم للامتحان' : (/مهم/.test(String(b0.badge || '')) ? 'مهم' : '')) };
@@ -1550,6 +1637,14 @@ export default {
             }
           }, 502);
         }
+        // v6.14: review pass (can be turned off with review:false from the client)
+        if (body.review !== false) {
+          try {
+            const rv = await reviewScenesAgainstSource(env, result.scenes, text);
+            result.scenes = rv.scenes;
+            result.review = { corrections_applied: rv.applied };
+          } catch (_) { /* the unreviewed script is still valid */ }
+        }
         return jsonResponse(result);
       }
 
@@ -1597,8 +1692,9 @@ export default {
           ? 'Egyptian Arabic accent. Speak only the transcript after the colon, never the instruction itself: ' + fixPronunciation(narration)
           : fixPronunciation(narration);
         const ttsBody = JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: spokenText, speech_metadata: { style } }] }],
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice } } }
+          contents: [{ role: 'user', parts: [{ text: spokenText }] }],
+          // v6.13: documented shape. The old { voice } was ignored, so every chunk got a random voice (female then male).
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } }
         });
         let ttsRes = null;
         for (let ta = 0; ta < 3; ta++) {
