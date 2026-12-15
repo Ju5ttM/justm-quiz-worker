@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.9-regen-point';
+const BUILD_VERSION = 'v6.11-multi-key-health';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -254,13 +254,46 @@ const DESIGN_SUMMARY_SCHEMA = {
 
 const PROMPT_VERSIONS = { video_script: '5', video_explain: '26', video_brain: '3' };
 
+// v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
+// When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
+// A key that just failed is skipped for a while. Calls that reference an uploaded file (Files API) stay on the first key,
+// because uploaded files belong to the key/project that uploaded them.
+const GEMINI_KEY_COOLDOWN = {};
+function geminiKeys(env) {
+  const out = [];
+  [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3, env.GEMINI_API_KEY_4].forEach((k) => {
+    const v = String(k || '').trim();
+    if (v && out.indexOf(v) < 0) out.push(v);
+  });
+  return out;
+}
+async function geminiFetch(env, url, init, canFailover) {
+  const all = geminiKeys(env);
+  if (!all.length) return fetch(url, init);
+  const now = Date.now();
+  let keys = canFailover === false ? [all[0]] : all.slice().sort((a, b) => ((GEMINI_KEY_COOLDOWN[a] || 0) > now ? 1 : 0) - ((GEMINI_KEY_COOLDOWN[b] || 0) > now ? 1 : 0));
+  let res = null;
+  for (let i = 0; i < keys.length; i++) {
+    res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] } });
+    if (res.ok || i === keys.length - 1) return res;
+    if ([429, 401, 403].includes(res.status)) {
+      GEMINI_KEY_COOLDOWN[keys[i]] = Date.now() + (res.status === 429 ? 60000 : 600000);
+      try { await res.text(); } catch (_) {}
+      continue;
+    }
+    return res;
+  }
+  return res;
+}
+
 async function callGeminiText(env, parts) {
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
-  const r = await fetch(apiUrl, {
+  const textBody = JSON.stringify({ contents: [{ role: 'user', parts }] });
+  const r = await geminiFetch(env, apiUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-    body: JSON.stringify({ contents: [{ role: 'user', parts }] }),
-  });
+    headers: { 'Content-Type': 'application/json' },
+    body: textBody,
+  }, !/fileData|file_data|fileUri|file_uri/.test(textBody));
   if (!r.ok) {
     const err = new Error('Gemini API error: ' + (await r.text()));
     err.status = r.status;
@@ -664,11 +697,11 @@ async function callGemini(env, parts, extraConfig) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt === maxAttempts - 1) apiUrl = urlFor(fallbackModel);
     try {
-      apiResponse = await fetch(apiUrl, {
+      apiResponse = await geminiFetch(env, apiUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+        headers: { 'Content-Type': 'application/json' },
         body: requestBody,
-      });
+      }, !/fileData|file_data|fileUri|file_uri/.test(String(requestBody)));
     } catch (networkError) {
       if (attempt + 1 >= maxAttempts) {
         throw Object.assign(new Error('تعذّر الاتصال بخدمة Gemini مؤقتًا. التقدم المحفوظ آمن؛ اضغط «استكمال» بعد قليل.'), { status: 503 });
@@ -891,7 +924,7 @@ export default {
         return jsonResponse({
           binding: !!(env.COURSES_WORKER && typeof env.COURSES_WORKER.fetch === 'function'),
           binding_type: typeof env.COURSES_WORKER,
-          gemini_key: !!env.GEMINI_API_KEY,
+          gemini_key: !!env.GEMINI_API_KEY, gemini_keys_count: geminiKeys(env).length,
           kv: !!env.QUIZ_KV,
         });
       }
@@ -1052,11 +1085,12 @@ export default {
         if (cached && Date.now() - cached.t < 45000) return jsonResponse({ build: BUILD_VERSION, state: cached.state, reason: cached.reason, checked_at: cached.t, cached: true });
         let status = 0, errText = '';
         try {
-          const pr = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+          // v6.11: probe through geminiFetch so the status card reflects ALL keys (it used to test only the first one and kept saying "Unavailable").
+          const pr = await geminiFetch(env, `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ok' }] }], generationConfig: { maxOutputTokens: 4 } })
-          });
+          }, true);
           status = pr.status;
           if (!pr.ok) { try { errText = await pr.text(); } catch (_) {} }
         } catch (_) { status = 0; }
@@ -1569,7 +1603,7 @@ export default {
         let ttsRes = null;
         for (let ta = 0; ta < 3; ta++) {
           try {
-            ttsRes = await fetch(ttsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: ttsBody });
+            ttsRes = await geminiFetch(env, ttsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ttsBody }, true);
           } catch (_) { ttsRes = null; }
           if (ttsRes && ttsRes.ok) break;
           const stt = ttsRes ? ttsRes.status : 0;
