@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.20-names-mnemonic-minscenes';
+const BUILD_VERSION = 'v6.20-names-mnemonic';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -1363,7 +1363,7 @@ export default {
         // (e.g. bank types + what each does + why they matter) is told to live in ONE scene so the finished video
         // does not feel chopped into small clips.
         const countRule = hasTarget && partTotal === 1
-          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد وبحد أدنى ' + Math.max(2, Math.min(sceneTarget, Math.ceil(sceneTarget * 0.6))) + ' مشاهد (قسّم حسب عناوين وأقسام المحاضرة، ولا تضع المحاضرة كلها في مشهد واحد)؛ ولا تقطّع موضوعًا واحدًا لتبلغ هذا العدد.')
+          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد؛ لو المواضيع أقل فاكتب أقل ولا تقطّع موضوعًا لتبلغ هذا العدد.')
           : partTotal > 1
           ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، بحد أقصى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها؛ لو أقل فاكتب أقل.')
           : 'اجعل عدد المشاهد حسب عدد المواضيع الكبرى (غالبًا من 4 إلى 10) ولا تقطّع الموضوع الواحد.';
