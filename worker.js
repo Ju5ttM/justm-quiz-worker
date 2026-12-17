@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.20-board-speech';
+const BUILD_VERSION = 'v6.19-audit-cache';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -656,43 +656,6 @@ const REVIEW_SCHEMA = {
   properties: { corrections: { type: 'ARRAY', items: { type: 'OBJECT', properties: { find: { type: 'STRING' }, replace: { type: 'STRING' } }, required: ['find', 'replace'] } } },
   required: ['corrections']
 };
-// v6.20: spoken names + memory trick. The model sometimes explains an item without saying its name, puts the memory trick far from
-// the list it summarises, or says different words from the ones written. These fix the board before the beats are built.
-const arNorm = (v) => String(v == null ? '' : v).replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
-const arStems = (v) => arNorm(v).split(/[^\u0621-\u064AA-Za-z]+/).map((w) => w.replace(/^(وال|بال|فال|كال|لل|ال)/, '')).filter((w) => w.length >= 3).map((w) => w.slice(0, 4));
-const arShare = (needle, hay) => { const n = arStems(needle), h = new Set(arStems(hay)); return n.length ? n.filter((w) => h.has(w)).length / n.length : 1; };
-const isMemoryTrick = (b) => !!b && b.type === 'note' && /حيله/.test(arNorm(b.title));
-
-function fixBoardSpeech(board) {
-  board.forEach((b) => {
-    if (b.type !== 'question') (b.items || []).forEach((it) => {
-      const name = String(it.label || '').replace(/\[\[|\]\]/g, '').replace(/^\s*[\d٠-٩]+\s*[.)\-]\s*/, '').trim();
-      if (name && name.split(/\s+/).length <= 8 && it.say && arShare(name, it.say) < 0.6) it.say = name + ': ' + it.say;
-    });
-    if (isMemoryTrick(b)) {
-      const written = String(b.text || '').replace(/\[\[|\]\]/g, '').replace(/\s*=\s*/g, ' يعني ').trim();
-      if (written && arShare(written, b.say) < 0.8) b.say = 'الحيلة: ' + written + (/[.!؟]$/.test(written) ? ' ' : '. ') + (b.say || '');
-    }
-  });
-  // put each memory trick right after the list it summarises (and after that list's diagram / table)
-  board.filter(isMemoryTrick).forEach((trick) => {
-    const rest = board.filter((b) => b !== trick);
-    let at = -1, best = 1;
-    rest.forEach((b, i) => {
-      if (isMemoryTrick(b) || b.type === 'question') return;
-      const names = (b.items || []).map((it) => it.label).concat(b.table ? b.table.rows.map((r) => r[0]) : []);
-      const words = new Set(arStems(trick.text));
-      const score = names.filter((n) => arStems(n).some((w) => words.has(w))).length;
-      if (score > best) { best = score; at = i; }
-    });
-    if (at < 0) return;
-    while (rest[at + 1] && (rest[at + 1].type === 'table' || rest[at + 1].type === 'flow')) at++;
-    rest.splice(at + 1, 0, trick);
-    board.splice(0, board.length, ...rest);
-  });
-  return board;
-}
-
 const REVIEW_SKIP_KEYS = { say: 1, say2: 1, row_say: 1, narration: 1, icon: 1, type: 1, visual_type: 1, kind: 1, badge: 1 };
 function collectBoardStrings(node, out, key) {
   if (typeof node === 'string') { if (!REVIEW_SKIP_KEYS[key] && node.trim().length >= 3) out.push(node); return; }
@@ -714,7 +677,7 @@ async function reviewScenesAgainstSource(env, scenes, sourceText) {
   const src = String(sourceText || '').trim();
   if (!src || !Array.isArray(scenes) || !scenes.length) return { scenes, applied: 0 };
   const strings = [];
-  scenes.forEach((sc, i) => { const arr = []; collectBoardStrings({ title: sc.title, on_screen: sc.on_screen, bullets: sc.bullets, board: sc.board, table: sc.table }, arr, ''); arr.forEach((t) => strings.push('[' + (i + 1) + '] ' + t)); });
+  const skipReviewBlk = (b) => !!(b && /حيلة/.test(String(b.title || ''))); scenes.forEach((sc, i) => { const arr = []; const boardForReview = Array.isArray(sc.board) ? sc.board.filter((b) => !skipReviewBlk(b)) : sc.board; collectBoardStrings({ title: sc.title, on_screen: sc.on_screen, bullets: sc.bullets, board: boardForReview, table: sc.table }, arr, ''); arr.forEach((t) => strings.push('[' + (i + 1) + '] ' + t)); });
   if (!strings.length) return { scenes, applied: 0 };
   const prompt =
     'أنت مراجع لغوي وعلمي دقيق. قارن النص المكتوب على سبورة فيديو تعليمي (القائمة الثانية) بنص المحاضرة الأصلي (القائمة الأولى)، وأخرج التصحيحات الضرورية فقط كأزواج {find, replace}. ' +
@@ -1399,10 +1362,11 @@ export default {
         // v6.5: the scene count is a CEILING driven by topics, not a quota driven by page count. Related material
         // (e.g. bank types + what each does + why they matter) is told to live in ONE scene so the finished video
         // does not feel chopped into small clips.
+        const minScenes = (partTotal === 1 && (text.length > 4000 || images.length >= 6)) ? Math.min(5, Math.max(2, Math.floor(text.length / 4500), Math.floor(images.length / 3))) : 1;
         const countRule = hasTarget && partTotal === 1
-          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد؛ لو المواضيع أقل فاكتب أقل ولا تقطّع موضوعًا لتبلغ هذا العدد.')
+          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة: بحد أدنى ' + minScenes + ' مشاهد وبحد أقصى ' + Math.max(minScenes, sceneTarget) + ' مشاهد؛ لا تضغط محاضرة طويلة في مشهد واحد.')
           : partTotal > 1
-          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، بحد أقصى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها؛ لو أقل فاكتب أقل.')
+          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، من ' + Math.max(1, Math.min(2, sceneTarget)) + ' إلى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها.')
           : 'اجعل عدد المشاهد حسب عدد المواضيع الكبرى (غالبًا من 4 إلى 10) ولا تقطّع الموضوع الواحد.';
         // v6.6: theory used to be dumped as one long paragraph on the board with a single 30-80 word spoken beat, so the
         // narrator skimmed it. Long theory is now split into several boards / items, each with its own spoken beat.
@@ -1417,12 +1381,11 @@ export default {
           'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
           'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
-          'say كل بند أو صف تبدأ باسمه كما هو مكتوب (مثل: «نظام محاسبة التكاليف: ده شغله...»)، وممنوع «النظام ده» أو «النوع ده» من غير ما تقول اسمه. ' +
-          'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
+          'قاعدة ذكر الاسم (إلزامية): في بداية say لأي item وفي بداية كل عنصر في row_say، لازم تنطق اسم العنصر (label أو العمود الأول في الجدول) صراحةً بالاسم الأول قبل ما تشرحه. ممنوع تبدأ بضمير مبهم زي «النظام ده غرضه كذا» أو «النوع ده» قبل ما تقول اسمه. الممنوع هو قراءة الشرح المكتوب حرفيًا، مش نطق الاسم. قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
           'قاعدة الدقة (مهمة): كل كلمة تكتبها على السبورة (عناوين، تعريفات، خلايا جداول) تُنسخ من المصدر بحروفها وهمزاتها كما هي، وراجع كل مصطلح اقتصادي أو علمي حرفًا بحرف قبل ما تكتبه (مثل العائد، الائتمان، الأثمان، الندرة النسبية)، وممنوع أي حرف زائد أو ناقص أو مقلوب. ' +
           'وفي حقول say فقط (مش على السبورة) شكّل بالحركات المصطلحات اللي ممكن تتنطق غلط، مثل: النُّدرة النِّسبيّة، العَائد، السُّيولة. ولا تكتب أي كلمة إنجليزية داخل say؛ اكتب المصطلح الإنجليزي بنطقه العربي أو اذكر معناه العربي بس. ' +
           'الإضافات التعليمية (مهمة، وتُحسب خارج حد الـ130 كلمة المكتوبة): (1) مثال مصري: في say الخاص بكل تعريف أو بند رئيسي أضف جملة أو جملتين بمثال من الحياة اليومية في مصر (جنيه، سعر، مرتب، بنك، سوق، مصاريف البيت) يوضح الفكرة، دون أرقام غير موجودة في المصدر. ' +
-          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay تبدأ بنطق جملة الحيلة المكتوبة في text بنفس كلماتها حرفيًا (ممنوع كلمة منطوقة تختلف عن المكتوبة) ثم تربط كل كلمة باسم العنصر (حتى 30 كلمة)، وكلمات الحيلة مأخوذة من أسماء العناصر نفسها، ومكانها بعد لوحة القائمة أو مخططها مباشرة وليس في آخر المشهد؛ لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
+          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر، أضف لوحة type=\"note\" عنوانها «حيلة للحفظ» وضعها داخل board فورًا ومباشرةً بعد لوحة القائمة أو المخطط المخصص لها (ممنوع تأخيرها لآخر المشهد عند «غلطة شائعة» و«سؤال سريع»). اكتب الحيلة أو الاختصار في text بنفس الكلمات التي ستنطقها في say حرفيًا (ممنوع كتابة صياغة في text وصياغة مختلفة في say)، ثم اشرح في say معنى كل كلمة فيها. لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
           '(3) غلطة شائعة: في آخر كل مشهد مهم أضف لوحة type=\"warning\" عنوانها «غلطة شائعة في الامتحان» وbadge «مهم للامتحان» وtext سطر أو سطرين (حتى 25 كلمة) عن خلط شائع بين مفهومين أو شرط ينساه الطالب، مبنية على ما في المصدر فقط. ' +
           '(4) سؤال سريع: في آخر المشهد أضف لوحة type=\"question\" عنوانها «سؤال سريع» وtext سؤال واحد قصير من المصدر، ومعها items فيها عنصر واحد label «الإجابة» وtext الإجابة المختصرة من المصدر، وsay اللوحة تقول «فكّر ثانية.. وتعالى نشوف الإجابة» وsay العنصر يقول الإجابة ويشرحها. ' +
           'لوحات (2) و(3) و(4) زيادة على الحد الأقصى للوحات المشهد ولا تُحسب منه. ' +
@@ -1699,7 +1662,6 @@ export default {
               });
               board = out;
             }
-            fixBoardSpeech(board);
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
             board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table && b.row_say && b.row_say.length) b.row_say.forEach((t) => beats.push(t)); else if (b.table || b.fill) beats.push(b.say2); });
