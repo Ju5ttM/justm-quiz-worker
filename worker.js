@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.19-audit-cache';
+const BUILD_VERSION = 'v6.20-names-mnemonic-minscenes';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '31', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '32', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
