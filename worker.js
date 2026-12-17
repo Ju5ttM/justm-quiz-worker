@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.16-egyptian-voice';
+const BUILD_VERSION = 'v6.19-audit-cache';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '29', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '31', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
@@ -738,6 +738,84 @@ function tableRowSayFallback(headers, row) {
 }
 
 const rowSayIsUsable = (t) => typeof t === 'string' && cleanSayText(t, 900).length >= 12;
+
+// ---- v6.19: numbers audit (deterministic, no AI) ------------------------------------------------------
+// 1) every `eq` made only of numbers and + - × ÷ ( ) % must be arithmetically true (catches wrong calculations),
+// 2) numbers written in a table that never appear in the lecture text are listed as a soft note (a computed number is fine).
+function evalArithmetic(expr) {
+  const src = String(expr).replace(/\s+/g, '');
+  let pos = 0;
+  const peek = () => src[pos];
+  const parseExpr = () => { let v = parseTerm(); while (peek() === '+' || peek() === '-') { const op = src[pos++]; const r = parseTerm(); v = op === '+' ? v + r : v - r; } return v; };
+  const parseTerm = () => { let v = parseFactor(); while (peek() === '*' || peek() === '/') { const op = src[pos++]; const r = parseFactor(); v = op === '*' ? v * r : v / r; } return v; };
+  const parseFactor = () => {
+    if (peek() === '-') { pos++; return -parseFactor(); }
+    if (peek() === '+') { pos++; return parseFactor(); }
+    if (peek() === '(') { pos++; const v = parseExpr(); if (peek() !== ')') throw new Error('paren'); pos++; return v; }
+    const m = /^\d+(?:\.\d+)?/.exec(src.slice(pos));
+    if (!m) throw new Error('tok');
+    pos += m[0].length;
+    return parseFloat(m[0]);
+  };
+  try { const v = parseExpr(); return pos === src.length ? v : NaN; } catch (_) { return NaN; }
+}
+
+function checkEq(eq) {
+  let t = String(eq == null ? '' : eq).replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.'); // Arabic-Indic digits first
+  if (/[A-Za-z\u0600-\u06FF]/.test(t)) return null; // letters / words: cannot be checked
+  while (/\d,\d{3}/.test(t)) t = t.replace(/(\d),(\d{3})/g, '$1$2');
+  t = t.replace(/[×✕]/g, '*').replace(/÷/g, '/').replace(/[−–]/g, '-').replace(/≥/g, '>=').replace(/≤/g, '<=').replace(/٪/g, '%');
+  const chain = (text) => {
+    const parts = text.split(/(>=|<=|=|>|<)/);
+    if (parts.length < 3) return null;
+    const vals = [];
+    for (let i = 0; i < parts.length; i += 2) { const v = evalArithmetic(parts[i]); if (!isFinite(v)) return null; vals.push(v); }
+    for (let i = 0; i + 1 < vals.length; i++) {
+      const rel = parts[2 * i + 1], a = vals[i], b = vals[i + 1];
+      const tol = Math.max(0.011, 0.006 * Math.max(Math.abs(a), Math.abs(b)));
+      const ok = rel === '=' ? Math.abs(a - b) <= tol : rel === '>' ? a > b : rel === '<' ? a < b : rel === '>=' ? a >= b - tol : a <= b + tol;
+      if (!ok) return { bad: true, a: Math.round(a * 10000) / 10000, b: Math.round(b * 10000) / 10000 };
+    }
+    return { bad: false };
+  };
+  if (t.indexOf('%') < 0) return chain(t);
+  // a "%" is ambiguous ("40% × 200" means ×0.4, but "... × 100 = 25%" is just a label): accept the equation if EITHER reading holds
+  const asFraction = chain(t.replace(/(\d+(?:\.\d+)?)\s*%/g, '($1*0.01)'));
+  const asLabel = chain(t.replace(/%/g, ''));
+  if ((asFraction && !asFraction.bad) || (asLabel && !asLabel.bad)) return { bad: false };
+  return asLabel || asFraction;
+}
+
+function auditBoardScenes(scenes, sourceText) {
+  const issues = [];
+  const norm = (v) => String(v == null ? '' : v).replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/\[\[|\]\]/g, '').replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
+  const srcSet = new Set((norm(sourceText).match(/\d+(?:\.\d+)?/g) || []).map((x) => String(parseFloat(x))));
+  const checkNums = srcSet.size >= 8;
+  (Array.isArray(scenes) ? scenes : []).forEach((sc, si) => {
+    let nNum = 0;
+    const seen = new Set();
+    (Array.isArray(sc && sc.board) ? sc.board : []).forEach((b) => {
+      (Array.isArray(b.items) ? b.items : []).forEach((it) => {
+        if (it && it.eq) {
+          const r = checkEq(it.eq);
+          if (r && r.bad) issues.push({ scene: si, kind: 'eq', msg: 'المعادلة «' + String(it.eq).slice(0, 80) + '» غير متسقة (' + r.a + ' مقابل ' + r.b + ')' });
+        }
+      });
+      if (checkNums && b.table && Array.isArray(b.table.rows)) {
+        b.table.rows.forEach((row) => (Array.isArray(row) ? row : []).forEach((cell) => {
+          (norm(cell).match(/\d+(?:\.\d+)?/g) || []).forEach((tok) => {
+            const v = parseFloat(tok);
+            if (Number.isInteger(v) && v < 10) return; // row numbers / tiny counts are too common to check
+            if (srcSet.has(String(v)) || seen.has(String(v)) || nNum >= 4) return;
+            seen.add(String(v)); nNum++;
+            issues.push({ scene: si, kind: 'num', msg: 'الرقم ' + tok + ' في جدول «' + String(b.title || '').slice(0, 40) + '» مش موجود في نص المحاضرة (لو رقم محسوب تجاهل الملاحظة)' });
+          });
+        }));
+      }
+    });
+  });
+  return issues.slice(0, 60);
+}
 
 async function callGemini(env, parts, extraConfig) {
   const urlFor = (m) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
@@ -1325,9 +1403,12 @@ export default {
           'أنواع اللوحات (type): definition (تعريف)، info (معلومة)، warning (تنبيه أو عيوب أو أخطاء شائعة)، example (مثال أو فوائد أو نتائج)، note (ملاحظة)، summary (أهداف أو استخدامات أو خلاصة)، question (نص مسألة)، steps (خطوات حل)، flow (مخطط خطوات أو مراحل بأسهم من 3 إلى 6 عقد)، formula (قانون)، table (جدول)، fill (جدول ناقص يُكمَّل خلية خلية). نوّع اللوحات ولا تكرر نفس النوع في كل المشهد. ' +
           'كل لوحة: title عنوان قصير يتضمن العدد إن وُجد (مثل: استخدامات جداول الحياة (3 استخدامات))، وicon رمز تعبيري واحد مناسب، وbadge اختياري ("مهم" أو "مهم جداً" أو "مهم للامتحان") لما يتوقع أن يأتي في الامتحان، وsay (إجباري) ما يقوله المدرّس عند ظهور اللوحة من 30 إلى 80 كلمة. ' +
           'لأنواع الصناديق (definition وinfo وwarning وexample وnote وsummary وquestion وsteps وflow): التعريف يُكتب كاملًا في text مع الكلمة المهمة بين [[ ]]، ومعه items لو فيه نقاط. كل item فيه icon (رمز تعبيري)، وlabel (عنوان النقطة من 2 إلى 8 كلمات)، وtext (شرح من سطر أو سطرين من المصدر — إجباري ولا يُترك فارغًا إلا في steps وflow)، وsay (إجباري: ما يقوله المدرّس عن النقطة من 25 إلى 70 كلمة، يزيد على المكتوب ولا يكرره). حتى 7 نقاط في اللوحة. ' +
-          'الجداول: table {headers,rows} حتى 10 صفوف و6 أعمدة (العمود الأول اسم العنصر، ضع [[ ]] على خلية أو اثنتين مهمتين). ولو في المصدر عنوان متداخل (مثل «السهم (أ)» فوق عمودين فرعيين) فلا تحذف عمودًا: اكتب اسم المجموعة في عنوان كل عمود فرعي مثل «(أ) العائد» و«(أ) العائد المتوقع» ولوحة الجدول نفسها يكون say فيها مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا الجدول وكم صفًا فيه. ثم حقل row_say (إجباري): مصفوفة نصوص بنفس عدد الصفوف وبنفس الترتيب بالضبط، وكل عنصر هو ما يقوله المدرّس عن هذا الصف وحده (من 20 إلى 45 كلمة): يبدأ باسم العنصر في العمود الأول ثم يشرح كل خلية في الصف بالترتيب بكلام طبيعي، فلا يقفز فوق أي خلية ولا يكتفي بذكر الأسماء ولا يكرر الصف السابق، ولا يكتب جملًا عامة مثل «نراجع الجدول بالتفصيل». لا تكتب say2 للجداول العادية، وشرح صفوف الجداول لا يُحسب ضمن حد كلمات المشهد. القانون: formula بنص القانون ومعه title باسمه، ثم لوحة table تشرح كل رمز. ' +
+          'الجداول: table {headers,rows} حتى 10 صفوف و6 أعمدة (العمود الأول اسم العنصر، ضع [[ ]] على خلية أو اثنتين مهمتين). ولو في المصدر عنوان متداخل (مثل «السهم (أ)» فوق عمودين فرعيين) فلا تحذف عمودًا: اكتب اسم المجموعة في عنوان كل عمود فرعي مثل «(أ) العائد» و«(أ) العائد المتوقع». وفي أي خلية لا تكتب أكثر من نحو 25 كلمة لأن الخط صغير على الموبايل: اكتب الكلمات المفتاحية في الخلية واحكِ التفصيل في row_say، أو حوّل الصف الطويل إلى لوحة items. ولوحة الجدول نفسها يكون say فيها مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا الجدول وكم صفًا فيه. ثم حقل row_say (إجباري): مصفوفة نصوص بنفس عدد الصفوف وبنفس الترتيب بالضبط، وكل عنصر هو ما يقوله المدرّس عن هذا الصف وحده (من 20 إلى 45 كلمة): يبدأ باسم العنصر في العمود الأول ثم يشرح كل خلية في الصف بالترتيب بكلام طبيعي، فلا يقفز فوق أي خلية ولا يكتفي بذكر الأسماء ولا يكرر الصف السابق، ولا يكتب جملًا عامة مثل «نراجع الجدول بالتفصيل». لا تكتب say2 للجداول العادية، وشرح صفوف الجداول لا يُحسب ضمن حد كلمات المشهد. القانون: formula بنص القانون ومعه title باسمه، ثم لوحة table تشرح كل رمز. ' +
           'جدول يطلب المصدر إكماله أو يُحسب خانة خانة (مثل جدول الحياة): استخدم type="fill" مع fill: headers، وrows_before الجدول كما أُعطي والمجهول فيه "....", وrows_final الجدول بعد الإكمال كاملًا (حتى 12 صفًا)، وsteps لكل عمود مجهول {col رقم العمود من 0, label, formula, cells: معادلات رقمية لكل صف بنفس الترتيب مثل 76291 = 76718 − 427، وتُترك الخانة المعطاة أصلًا فارغة}، وsay يقدّم الجدول وsay2 يشرح ترتيب الإكمال. ' +
           'المسائل الحسابية بترتيب ملفات JustM: (1) question نص المسألة بالمعطيات والمطلوب، (2) table جدول المعطيات، (3) formula القانون، (4) steps خطوات الحل: كل item فيه label اسم ما نحسبه، وeq المعادلة بالأرقام فقط (أرقام ورموز + − × ÷ = بدون حروف عربية، مثل 2,000 = 1,000 + 1,000)، وsay تشرح بتفصيل، (5) table جدول النتيجة والقرار النهائي. لو المصدر يعرض الحل فقط فأعد بناء السؤال والمعطيات من أرقام الحل كأنك المدرّس دون أي رقم غير موجود في المصدر. راجع كل عملية حسابية مرتين وصحّح أي رقم لا يطابق المصدر. ' +
+          'قاعدة الأرقام الناتجة (مهمة جدًا في المسائل وجداول الحل والتحقق وقوائم الدخل): أي رقم يكون ناتج عملية (مجموع أو فرق أو ضرب كمية في سعر أو نسبة...) لا يُقرأ كرقم مجرد. '
+          + 'اشرح في say أو row_say كيف طلع: قل العملية والأرقام التي دخلت فيها بأسمائها ثم الناتج، مثال: «التكاليف المتغيرة في الوضع القديم: بنضرب الوحدات اللي اتباعت، خمسة وعشرين ألف وحدة، في تكلفة الوحدة الواحدة خمسة جنيه، فيطلع مية وخمسة وعشرين ألف جنيه». '
+          + 'وفي جدول التحقق أو قائمة الدخل اشرح صفًا صفًا من أين جاء كل رقم (من المعطيات أو من الصف السابق)، وعند المقارنة بين وضعين (قديم وجديد) قل ما الذي تغيّر ولماذا، ولا تكتفِ بذكر الأرقام. ' +
           'يجوز في بداية قسم كبير مشهد قصير فيه لوحة flow تعرض المراحل بأسهم، وبعده مشاهد تكتب مضمون كل مرحلة. ' +
           'التظليل [[ ]] يُستعمل فقط في text وفي خلايا الجداول، ومن 1 إلى 3 مرات في اللوحة، ولا يوضع في say ولا في eq ولا في العناوين. لا تستخدم markdown ولا HTML. ' +
           'إن كانت الصفحة المصدر مرفقة كصورة وفيها جدول أو مسألة فضع source_image_index (رقم الصورة من 0) في المشهد. ' +
@@ -1645,6 +1726,7 @@ export default {
             result.review = { corrections_applied: rv.applied };
           } catch (_) { /* the unreviewed script is still valid */ }
         }
+        try { result.audit = auditBoardScenes(result.scenes, text); } catch (_) { result.audit = []; }
         return jsonResponse(result);
       }
 
@@ -1699,21 +1781,45 @@ export default {
         const spokenText = body.dialect === true
           ? 'Egyptian Arabic accent. Speak only the transcript after the colon, never the instruction itself: ' + fixPronunciation(narration)
           : fixPronunciation(narration);
-        const ttsBody = JSON.stringify({
+        // v6.17: EVERY voice (also the Egyptian ones from the voice library) goes through the documented shape
+        // { prebuiltVoiceConfig: { voiceName } }. Before, only Kore/Puck/Charon/Aoede did; any other id was sent as { voice },
+        // which the API ignores, so the request fell back to a default (non-Egyptian) voice that could also change between chunks.
+        // The old shape is kept only as a fallback if the API answers 400 for the documented one.
+        // v6.19: optional cache. Bind a KV namespace named TTS_CACHE and the same voice + same text never costs a second TTS call
+        // (re-generating one point only pays for the sentences that really changed). Without the binding nothing changes.
+        let cacheKey = '';
+        if (env.TTS_CACHE) {
+          try {
+            const dg = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(voice) + '|' + spokenText));
+            cacheKey = 'tts:' + Array.from(new Uint8Array(dg)).map((b) => b.toString(16).padStart(2, '0')).join('');
+            const hit = await env.TTS_CACHE.get(cacheKey);
+            if (hit) return jsonResponse({ mimeType: 'audio/wav', sampleRate: 24000, audioBase64: hit, voice, voiceShape: 'cached', cached: true });
+          } catch (_) { cacheKey = ''; }
+        }
+        const voiceShapes = [{ prebuiltVoiceConfig: { voiceName: voice } }];
+        if (!/^[A-Z][a-z]+$/.test(voice)) voiceShapes.push({ voice });
+        const buildTtsBody = (vc) => JSON.stringify({
           // speech_metadata.style is never read aloud (Gemini 3.8 TTS treats `text` as the verbatim transcript).
           contents: [{ role: 'user', parts: [{ text: spokenText, speech_metadata: { style: 'Egyptian Arabic, Cairo colloquial, friendly teacher' } }] }],
-          // v6.13: documented shape. The old { voice } was ignored, so every chunk got a random voice (female then male).
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: ['Kore', 'Puck', 'Charon', 'Aoede'].includes(voice) ? { prebuiltVoiceConfig: { voiceName: voice } } : { voice } } }
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: vc } }
         });
         let ttsRes = null;
-        for (let ta = 0; ta < 3; ta++) {
-          try {
-            ttsRes = await geminiFetch(env, ttsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ttsBody }, true);
-          } catch (_) { ttsRes = null; }
+        let shapeUsed = 0;
+        for (let si = 0; si < voiceShapes.length; si++) {
+          shapeUsed = si;
+          const ttsBody = buildTtsBody(voiceShapes[si]);
+          for (let ta = 0; ta < 3; ta++) {
+            try {
+              ttsRes = await geminiFetch(env, ttsUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ttsBody }, true);
+            } catch (_) { ttsRes = null; }
+            if (ttsRes && ttsRes.ok) break;
+            const stt = ttsRes ? ttsRes.status : 0;
+            if (ttsRes && ![429, 500, 502, 503, 504, 524].includes(stt)) break;
+            if (ta < 2) { try { if (ttsRes) await ttsRes.text(); } catch (_) {} await new Promise((r) => setTimeout(r, ta === 0 ? 1500 : 4000)); }
+          }
           if (ttsRes && ttsRes.ok) break;
-          const stt = ttsRes ? ttsRes.status : 0;
-          if (ttsRes && ![429, 500, 502, 503, 504, 524].includes(stt)) break;
-          if (ta < 2) { try { if (ttsRes) await ttsRes.text(); } catch (_) {} await new Promise((r) => setTimeout(r, ta === 0 ? 1500 : 4000)); }
+          if (!(ttsRes && ttsRes.status === 400 && si < voiceShapes.length - 1)) break;
+          try { await ttsRes.text(); } catch (_) {}
         }
         if (!ttsRes) return jsonResponse({ error: 'تعذر الاتصال بخدمة الصوت مؤقتًا. اضغط «استكمال» بعد قليل.' }, 503);
         if (!ttsRes.ok) {
@@ -1727,11 +1833,13 @@ export default {
         const audioBase64 = part?.inlineData?.data;
         if (!audioBase64) return jsonResponse({ error: 'Gemini لم يُرجع ملفًا صوتيًا صالحًا.' }, 502);
 
+        if (env.TTS_CACHE && cacheKey) { try { await env.TTS_CACHE.put(cacheKey, audioBase64, { expirationTtl: 60 * 60 * 24 * 60 }); } catch (_) { /* cache is optional */ } }
         return jsonResponse({
           mimeType: 'audio/wav',
           sampleRate: 24000,
           audioBase64,
-          voice
+          voice,
+          voiceShape: shapeUsed === 0 ? 'prebuilt' : 'legacy'
         });
       }
 
