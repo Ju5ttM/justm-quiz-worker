@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.20-names-mnemonic';
+const BUILD_VERSION = 'v6.20-board-speech';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -656,6 +656,43 @@ const REVIEW_SCHEMA = {
   properties: { corrections: { type: 'ARRAY', items: { type: 'OBJECT', properties: { find: { type: 'STRING' }, replace: { type: 'STRING' } }, required: ['find', 'replace'] } } },
   required: ['corrections']
 };
+// v6.20: spoken names + memory trick. The model sometimes explains an item without saying its name, puts the memory trick far from
+// the list it summarises, or says different words from the ones written. These fix the board before the beats are built.
+const arNorm = (v) => String(v == null ? '' : v).replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+const arStems = (v) => arNorm(v).split(/[^\u0621-\u064AA-Za-z]+/).map((w) => w.replace(/^(وال|بال|فال|كال|لل|ال)/, '')).filter((w) => w.length >= 3).map((w) => w.slice(0, 4));
+const arShare = (needle, hay) => { const n = arStems(needle), h = new Set(arStems(hay)); return n.length ? n.filter((w) => h.has(w)).length / n.length : 1; };
+const isMemoryTrick = (b) => !!b && b.type === 'note' && /حيله/.test(arNorm(b.title));
+
+function fixBoardSpeech(board) {
+  board.forEach((b) => {
+    if (b.type !== 'question') (b.items || []).forEach((it) => {
+      const name = String(it.label || '').replace(/\[\[|\]\]/g, '').replace(/^\s*[\d٠-٩]+\s*[.)\-]\s*/, '').trim();
+      if (name && name.split(/\s+/).length <= 8 && it.say && arShare(name, it.say) < 0.6) it.say = name + ': ' + it.say;
+    });
+    if (isMemoryTrick(b)) {
+      const written = String(b.text || '').replace(/\[\[|\]\]/g, '').replace(/\s*=\s*/g, ' يعني ').trim();
+      if (written && arShare(written, b.say) < 0.8) b.say = 'الحيلة: ' + written + (/[.!؟]$/.test(written) ? ' ' : '. ') + (b.say || '');
+    }
+  });
+  // put each memory trick right after the list it summarises (and after that list's diagram / table)
+  board.filter(isMemoryTrick).forEach((trick) => {
+    const rest = board.filter((b) => b !== trick);
+    let at = -1, best = 1;
+    rest.forEach((b, i) => {
+      if (isMemoryTrick(b) || b.type === 'question') return;
+      const names = (b.items || []).map((it) => it.label).concat(b.table ? b.table.rows.map((r) => r[0]) : []);
+      const words = new Set(arStems(trick.text));
+      const score = names.filter((n) => arStems(n).some((w) => words.has(w))).length;
+      if (score > best) { best = score; at = i; }
+    });
+    if (at < 0) return;
+    while (rest[at + 1] && (rest[at + 1].type === 'table' || rest[at + 1].type === 'flow')) at++;
+    rest.splice(at + 1, 0, trick);
+    board.splice(0, board.length, ...rest);
+  });
+  return board;
+}
+
 const REVIEW_SKIP_KEYS = { say: 1, say2: 1, row_say: 1, narration: 1, icon: 1, type: 1, visual_type: 1, kind: 1, badge: 1 };
 function collectBoardStrings(node, out, key) {
   if (typeof node === 'string') { if (!REVIEW_SKIP_KEYS[key] && node.trim().length >= 3) out.push(node); return; }
@@ -1380,12 +1417,12 @@ export default {
           'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
           'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
+          'say كل بند أو صف تبدأ باسمه كما هو مكتوب (مثل: «نظام محاسبة التكاليف: ده شغله...»)، وممنوع «النظام ده» أو «النوع ده» من غير ما تقول اسمه. ' +
           'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
           'قاعدة الدقة (مهمة): كل كلمة تكتبها على السبورة (عناوين، تعريفات، خلايا جداول) تُنسخ من المصدر بحروفها وهمزاتها كما هي، وراجع كل مصطلح اقتصادي أو علمي حرفًا بحرف قبل ما تكتبه (مثل العائد، الائتمان، الأثمان، الندرة النسبية)، وممنوع أي حرف زائد أو ناقص أو مقلوب. ' +
           'وفي حقول say فقط (مش على السبورة) شكّل بالحركات المصطلحات اللي ممكن تتنطق غلط، مثل: النُّدرة النِّسبيّة، العَائد، السُّيولة. ولا تكتب أي كلمة إنجليزية داخل say؛ اكتب المصطلح الإنجليزي بنطقه العربي أو اذكر معناه العربي بس. ' +
-          'قاعدة تسمية البنود (مهمة جدًا): كلما شرحت عنصرًا من قائمة أو نظامًا أو نوعًا أو مكوّنًا أو مرحلة، ابدأ جزء say الخاص به بذكر اسمه كما هو مكتوب على السبورة (مثال: «المكوّن الأول: نظام الموازنات التخطيطية، وغرضه...») ثم اشرح غرضه ووظيفته. ممنوع تمامًا أن تشرح غرض عنصر بدون ذكر اسمه، وممنوع قول «النظام ده» أو «النوع التاني» أو «المكوّن الأخير» وحدها بدل الاسم؛ والاسم يُذكر بنفس لفظه في كل مرة. ' +
           'الإضافات التعليمية (مهمة، وتُحسب خارج حد الـ130 كلمة المكتوبة): (1) مثال مصري: في say الخاص بكل تعريف أو بند رئيسي أضف جملة أو جملتين بمثال من الحياة اليومية في مصر (جنيه، سعر، مرتب، بنك، سوق، مصاريف البيت) يوضح الفكرة، دون أرقام غير موجودة في المصدر. ' +
-          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف لوحة type=\"note\" عنوانها «حيلة للحفظ». مكان اللوحة: تُوضع في مصفوفة board مباشرة بعد آخر لوحة من لوحات القائمة التي تلخّصها (فور انتهاء شرح آخر عنصر في القائمة)، وليس في آخر المشهد ولا بعد أقسام أخرى؛ وفي الـnarration يُقال شرحها في نفس هذا الموضع بالترتيب. محتوى الحيلة: text سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay تشرحه (حتى 30 كلمة). دقة الحيلة (مهمة): الكلمات المفتاحية في الحيلة تكون بنفس ترتيب عناصر القائمة بالضبط، وكل كلمة مفتاحية مأخوذة حرفيًا من اسم العنصر المقابل لها كما هو مكتوب على السبورة (مثلًا لو العنصر الأول «نظام الموازنات التخطيطية» فالكلمة المفتاحية «موازنات» أو «تخطيط» من اسمه، ولا تضع كلمة غير موجودة في اسمه). ونفس الكلمات المكتوبة في text هي نفسها التي تُنطق في say بدون أي تغيير أو استبدال بمرادف. راجع قبل الإخراج أن عدد الكلمات المفتاحية = عدد العناصر. لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
+          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay تبدأ بنطق جملة الحيلة المكتوبة في text بنفس كلماتها حرفيًا (ممنوع كلمة منطوقة تختلف عن المكتوبة) ثم تربط كل كلمة باسم العنصر (حتى 30 كلمة)، وكلمات الحيلة مأخوذة من أسماء العناصر نفسها، ومكانها بعد لوحة القائمة أو مخططها مباشرة وليس في آخر المشهد؛ لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
           '(3) غلطة شائعة: في آخر كل مشهد مهم أضف لوحة type=\"warning\" عنوانها «غلطة شائعة في الامتحان» وbadge «مهم للامتحان» وtext سطر أو سطرين (حتى 25 كلمة) عن خلط شائع بين مفهومين أو شرط ينساه الطالب، مبنية على ما في المصدر فقط. ' +
           '(4) سؤال سريع: في آخر المشهد أضف لوحة type=\"question\" عنوانها «سؤال سريع» وtext سؤال واحد قصير من المصدر، ومعها items فيها عنصر واحد label «الإجابة» وtext الإجابة المختصرة من المصدر، وsay اللوحة تقول «فكّر ثانية.. وتعالى نشوف الإجابة» وsay العنصر يقول الإجابة ويشرحها. ' +
           'لوحات (2) و(3) و(4) زيادة على الحد الأقصى للوحات المشهد ولا تُحسب منه. ' +
@@ -1662,6 +1699,7 @@ export default {
               });
               board = out;
             }
+            fixBoardSpeech(board);
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
             board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table && b.row_say && b.row_say.length) b.row_say.forEach((t) => beats.push(t)); else if (b.table || b.fill) beats.push(b.say2); });
