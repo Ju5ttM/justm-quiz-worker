@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.22-natural-say';
+const BUILD_VERSION = 'v6.23-teacher-pass';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,9 +252,9 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '34', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '35', video_brain: '3' };
 
-// v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
+// v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2 ... GEMINI_API_KEY_20
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
 // A key that just failed is skipped for a while. Calls that reference an uploaded file (Files API) stay on the first key,
 // because uploaded files belong to the key/project that uploaded them.
@@ -262,7 +262,7 @@ const GEMINI_KEY_COOLDOWN = {};
 function geminiKeys(env) {
   const out = [];
   const names = ['GEMINI_API_KEY'];
-  for (let n = 2; n <= 10; n++) names.push('GEMINI_API_KEY_' + n);
+  for (let n = 2; n <= 20; n++) names.push('GEMINI_API_KEY_' + n);
   names.forEach((nm) => {
     const v = String((env && env[nm]) || '').trim();
     if (v && out.indexOf(v) < 0) out.push(v);
@@ -636,6 +636,11 @@ const MNEMONIC_SCHEMA = {
   },
   required: ['tricks']
 };
+const ENRICH_SCHEMA = {
+  type: 'OBJECT',
+  properties: { beats: { type: 'ARRAY', items: { type: 'OBJECT', properties: { id: { type: 'STRING' }, say: { type: 'STRING' } }, required: ['id', 'say'] } } },
+  required: ['beats']
+};
 const TABLE_ROW_SAY_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -789,14 +794,17 @@ function ensureNamed(label, say) {
 }
 // A spoken line that only re-reads the board («label. text» word for word) teaches nothing: detect it so it can be rewritten.
 function sayCopiesBoard(label, text, say) {
-  const norm = (v) => String(v == null ? '' : v).replace(/\[\[|\]\]/g, ' ').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[^\u0600-\u06FFA-Za-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 2);
+  // filler the model puts in front of a copied line («أول هدف: هو ...», «النقطة التانية: إن ...») must not hide the copy
+  const FILL = new Set(['اول', 'اولا', 'تاني', 'ثاني', 'تالت', 'ثالث', 'رابع', 'خامس', 'سادس', 'سابع', 'ثامن', 'الاول', 'الاولى', 'التانية', 'الثانية', 'التالتة', 'الثالثة', 'هدف', 'النقطة', 'الخاصية', 'هو', 'هي', 'ان', 'انها', 'انه', 'يعني', 'خد', 'بالك']);
+  const norm = (v) => String(v == null ? '' : v).replace(/\[\[|\]\]/g, ' ').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/[^\u0600-\u06FFA-Za-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 2 && !FILL.has(w));
   const sw = norm(say);
-  if (sw.length < 3) return true;
+  // a teacher's line about one item is 25-70 words; fewer than ~15 real words means it only repeats the board
+  if (sw.length < 15) return true;
   const board = norm((label || '') + ' ' + (text || ''));
   const bw = new Set(board.map((w) => w.slice(0, 4)));
   if (!bw.size) return false;
   const shared = sw.filter((w) => bw.has(w.slice(0, 4))).length;
-  return shared / sw.length >= 0.8 && sw.length <= Math.max(14, Math.round(board.length * 1.4));
+  return shared / sw.length >= 0.75 && sw.length <= Math.max(15, Math.round(board.length * 1.6));
 }
 function mnemonicKeywords(text) {
   const t = String(text == null ? '' : text).replace(/\[\[|\]\]/g, '');
@@ -950,6 +958,8 @@ async function callGemini(env, parts, extraConfig) {
   const fallbackModel = (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT;
   let apiUrl = urlFor(GEMINI_MODEL), primaryErr = null;
   const config = Object.assign({ responseMimeType: 'application/json' }, extraConfig || {});
+  // Gemini 4 models (hydrogen / neon / carbon) ignore or reject sampling settings (400 when out of range) -> never send them to those
+  if (/gemini-4/i.test(String(GEMINI_MODEL))) { delete config.temperature; delete config.topP; delete config.topK; }
   const requestBody = JSON.stringify({
     contents: [{ role: 'user', parts }],
     generationConfig: config,
@@ -1706,7 +1716,59 @@ export default {
             (fixedI && Array.isArray(fixedI.items) ? fixedI.items : []).forEach((z) => { if (z && z.id && typeof z.say === 'string') iById[String(z.id)] = z.say; });
             ibatch.forEach((t) => { const got = cleanSayText(iById[t.id], 700); if (got.length >= 25) t.it.say = got; });
           }
-        } catch (_itemRepairErr) { /* the naming fallback below still keeps every line tied to its item */ }
+        } catch (_itemRepairErr) { console.error('item say repair failed:', String(_itemRepairErr && _itemRepairErr.message || _itemRepairErr).slice(0, 300)); }
+
+        // ---- v6.23: teacher pass. The model tends to write short, bookish "say" lines. For every scene, one call rewrites ALL its spoken
+        // beats (block intros + items) as a real Egyptian teacher: names the thing, explains the academic wording simply, gives an everyday
+        // example. Memory-trick notes and tables are left alone (their lines are tied to the screen word for word). ----
+        try {
+          const STYLE =
+            'أمثلة على الأسلوب المطلوب (للأسلوب فقط، لا تنقل محتواها):\n' +
+            '• مقدمة: «تخيل إنك سايق عربية بالليل. المحاسبة المالية زي المراية اللي بتبص فيها ورا، بتقولك كسبت كام السنة اللي فاتت. أما الإدارية فهي الكشاف اللي قدامك بينوّر الطريق للمدير جوه الشركة.»\n' +
+            '• تعريف أكاديمي: «طيب نربطها بالتعريف الأكاديمي: إعداد وتجهيز بيانات التكاليف وتقديمها للمديرين. ببساطة: المحاسب بيجمع الأرقام ويحللها ويقولهم معناها إيه، عشان يخططوا ويقيّموا الأداء.»\n' +
+            '• بند: «توفير المعلومات: يعني نديّ المدير الأرقام المضبوطة اللي يستند عليها. زي مدير عايز يعرف تكلفة التوصيل قبل ما يقرر يفتح خدمة توصيل للبيوت ولا لأ.»\n' +
+            '• بند فيه مصطلح: «التكاليف الثابتة يعني المصاريف اللي بتدفعها اشتغلت ولا ما اشتغلتش، زي إيجار المحل.»\n';
+          const jobs = [];
+          rawScenes.forEach((sc, si) => {
+            const bd = sc && Array.isArray(sc.board) ? sc.board : [];
+            const beats = [];
+            const screen = [];
+            bd.forEach((blk, bi) => {
+              if (!blk || typeof blk !== 'object') return;
+              const ty = String(blk.type || '').toLowerCase();
+              if (ty === 'note') return; // the memory trick is spoken exactly as written
+              screen.push('[لوحة ' + bi + '] ' + cleanSayText(blk.title, 160) + (blk.text ? ' — ' + cleanSayText(blk.text, 500) : '') + (blk.formula ? ' — ' + cleanSayText(blk.formula, 200) : ''));
+              beats.push({ id: bi + '', ref: blk, kind: 'block', title: cleanSayText(blk.title, 160), text: cleanSayText(blk.text || blk.formula, 500), cur: cleanSayText(blk.say, 900) });
+              const its = Array.isArray(blk.items) ? blk.items : [];
+              if (ty === 'table' || ty === 'fill' || ty === 'formula') return;
+              its.forEach((it, ii) => {
+                if (!it || typeof it !== 'object' || !(it.label || it.text)) return;
+                screen.push('   - ' + cleanSayText(it.label, 120) + ': ' + cleanSayText(it.text, 400));
+                beats.push({ id: bi + '.' + ii, ref: it, kind: 'item', title: cleanSayText(it.label, 120), text: cleanSayText(it.text, 400), cur: cleanSayText(it.say, 700) });
+              });
+            });
+            if (beats.length) jobs.push({ si, title: String(sc.title || ''), beats, screen });
+          });
+          await Promise.all(jobs.slice(0, 16).map(async (j) => {
+            try {
+              const ep =
+                'أنت أستاذ جامعي مصري بتشرح بصوتك لطلبتك على سبورة. أمامك مشهد من محاضرة: «' + j.title + '». اكتب من جديد كلام المدرس (say) لكل مقطع من المقاطع المرقّمة أدناه، بالعامية المصرية الطبيعية.\n' +
+                'القواعد: (1) ابدأ كل بند باسمه كما هو مكتوب ولا تقل «البند ده» أو «النظام ده». (2) فسّر الصياغة الأكاديمية بكلام بسيط يفهمه طالب، وقل معنى كل مصطلح (مثل التكاليف الثابتة، السيولة) بجملة من الحياة اليومية. (3) أضف لكل بند رئيسي مثالًا مصريًا قصيرًا (جنيه، سعر، مرتب، محل، مصنع، بيت) دون أرقام غير موجودة في المصدر. (4) ممنوع قراءة المكتوب حرفيًا أو بتغيير كلمة؛ كلامك يزيد على المكتوب ويشرحه. (5) مقاطع type=block: مقدمة قصيرة (25 إلى 60 كلمة) تقول عن ماذا اللوحة، ولو اللوحة تعريف أكاديمي فاحكِ التعريف ثم قل «ببساطة…» وفسّره، ولو فيها «بالبلدي» فاحكِها كاملة بتشبيهها. بدون تعداد بنود اللوحة (تُحكى كل واحدة في مقطعها). (6) مقاطع item: من 30 إلى 60 كلمة لكل بند. (7) لا تضف معلومة أو رقمًا ليس في المصدر. (8) لا كلمات إنجليزية ولا رموز رياضية ولا markdown، والأرقام تُكتب كلامًا إن أمكن. (9) لا تكتب افتتاحًا ولا ختامًا للمشهد.\n\n' +
+                STYLE + '\nالمكتوب على السبورة بالترتيب:\n' + j.screen.join('\n') + '\n\nالمقاطع المطلوب كتابتها:\n' +
+                j.beats.map((b) => 'id: ' + b.id + ' | type=' + b.kind + ' | ' + b.title + (b.text ? ' — ' + b.text : '')).join('\n') +
+                '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 14000) +
+                '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
+              const er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 });
+              const byId = {};
+              (er && Array.isArray(er.beats) ? er.beats : []).forEach((z) => { if (z && z.id != null && typeof z.say === 'string') byId[String(z.id)] = z.say; });
+              j.beats.forEach((b) => {
+                const got = cleanSayText(byId[b.id], 900);
+                const min = b.kind === 'item' ? 120 : 60;
+                if (got.length >= min && !sayCopiesBoard(b.title, b.text, got)) b.ref.say = got;
+              });
+            } catch (_one) { console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
+          }));
+        } catch (_enrichErr) { console.error('teacher pass failed:', String(_enrichErr && _enrichErr.message || _enrichErr).slice(0, 300)); }
 
         // ---- v6.22: every list of 3+ items gets a memory trick right after it (the model often skips it). One batched call. ----
         try {
@@ -1743,7 +1805,7 @@ export default {
               if (at >= 0) t.bd.splice(at + 1, 0, { type: 'note', icon: '💡', title: 'حيلة للحفظ', text: tx, say: sy });
             });
           }
-        } catch (_trickErr) { /* a missing trick is not an error */ }
+        } catch (_trickErr) { console.error('mnemonic repair failed:', String(_trickErr && _trickErr.message || _trickErr).slice(0, 300)); }
 
         result.scenes = rawScenes.slice(0, 30).map((x, i) => {
           x = x && typeof x === 'object' ? x : {};
