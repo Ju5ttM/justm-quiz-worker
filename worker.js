@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.24-budget';
+const BUILD_VERSION = 'v6.25-stream';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -1097,7 +1097,44 @@ function cleanSummary(s) {
   return sections.length ? { title: str(s.title, 160), sections } : null;
 }
 
+// v6.25: Cloudflare answers 524 when a request has produced no response bytes for ~100 s. The explainer call (big AI script + passes) can take
+// longer, so for video_explain the response STARTS at once and a blank keep-alive is sent every 12 s; the JSON follows at the end
+// (JSON.parse ignores leading whitespace). A failing status can no longer be sent after the start, so it rides inside the body as __justm_status.
 export default {
+  async fetch(request, env, ctx) {
+    let __m = '';
+    if (request.method === 'POST' && !request.headers.get('X-JustM-Action')) {
+      try { __m = String((await request.clone().json()).mode || ''); } catch (_) { __m = ''; }
+    }
+    if (__m === 'video_explain') {
+      const ts = new TransformStream();
+      const w = ts.writable.getWriter();
+      const enc = new TextEncoder();
+      const ka = setInterval(() => { w.write(enc.encode(' ')).catch(() => {}); }, 12000);
+      const job = (async () => {
+        try {
+          const res = await handleRequest(request, env);
+          let out = await res.text();
+          if (res.status >= 400) {
+            try { const o = JSON.parse(out); o.__justm_status = res.status; out = JSON.stringify(o); }
+            catch (_) { out = JSON.stringify({ error: String(out).slice(0, 300), __justm_status: res.status }); }
+          }
+          await w.write(enc.encode(out));
+        } catch (e) {
+          try { await w.write(enc.encode(JSON.stringify({ error: String((e && e.message) || e).slice(0, 300), __justm_status: 500 }))); } catch (_) {}
+        } finally {
+          clearInterval(ka);
+          try { await w.close(); } catch (_) {}
+        }
+      })();
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+      return new Response(ts.readable, { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders() } });
+    }
+    return handleRequest(request, env);
+  }
+};
+
+const __handler = {
   async fetch(request, env) {
     if (env && env.GEMINI_MODEL) GEMINI_MODEL = String(env.GEMINI_MODEL).trim();
     if (request.method === 'OPTIONS') return new Response(null, { headers: corsHeaders() });
@@ -1458,10 +1495,10 @@ export default {
       }
 
       if (mode === 'video_explain') {
-        // v6.24: Cloudflare cuts a request after ~100 s (HTTP 524). The optional teacher/trick/repair passes share what is left of an 85 s budget
+        // v6.24: Cloudflare cuts a request after ~100 s (HTTP 524). The optional teacher/trick/repair passes share what is left of a 150 s budget
         // and are skipped, never waited for, once it is gone: the script from the first call is always kept.
         const __t0 = Date.now();
-        const budgetLeft = () => 85000 - (Date.now() - __t0);
+        const budgetLeft = () => 150000 - (Date.now() - __t0);
         const withBudget = (pr, ms) => Promise.race([pr.catch(() => null), new Promise((r) => setTimeout(() => r(null), Math.max(0, ms)))]);
         const text = String(body.text || '').trim().slice(0, 70000);
         const images = Array.isArray(body.images) ? body.images.slice(0, 12) : [];
@@ -2408,3 +2445,4 @@ export default {
     }
   },
 };
+async function handleRequest(request, env) { return __handler.fetch(request, env); }
