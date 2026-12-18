@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.20-named-items';
+const BUILD_VERSION = 'v6.21-natural-say';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '32', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '33', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
@@ -612,6 +612,20 @@ async function recordAiHealth(env, ok, status, errText) {
 // revealed the rows at a fixed pace unrelated to what was being said. Now every table row has its own
 // spoken line (`row_say`), becomes its own narration beat, and the app shows each row exactly while
 // that line is spoken.
+const ITEM_SAY_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    items: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: { id: { type: 'STRING' }, say: { type: 'STRING' } },
+        required: ['id', 'say']
+      }
+    }
+  },
+  required: ['items']
+};
 const TABLE_ROW_SAY_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -757,7 +771,22 @@ function ensureNamed(label, say) {
   const hits = ws.filter((w) => sn.includes(w.slice(0, Math.min(w.length, 4)))).length;
   if (hits >= Math.min(2, ws.length)) return say;
   const name = String(label).replace(/\[\[|\]\]/g, '').replace(/^[\s\d٠-٩.\-–—)(:،]+/, '').trim();
-  return name ? name + '. ' + say : say;
+  if (!name) return say;
+  // «النظام ده» / «البند دي» / «هذه الخطوة» -> the real name, so the sentence stays natural instead of "name. generic sentence"
+  const DEM = /(ال(?:نظام|بند|خطوة|نقطة|صف|عنصر|مرحلة|نوع|وظيفة|هدف|أسلوب|طريقة|خطة|تقرير))\s+(?:ده|دي|دا|دة|هذا|هذه|ذلك|تلك)(?![\u0600-\u06FF])/;
+  if (DEM.test(String(say))) return String(say).replace(DEM, (m, noun) => (name.indexOf(noun.slice(2)) === 0 ? '«' + name + '»' : noun + ' «' + name + '»'));
+  return name + '. ' + say;
+}
+// A spoken line that only re-reads the board («label. text» word for word) teaches nothing: detect it so it can be rewritten.
+function sayCopiesBoard(label, text, say) {
+  const norm = (v) => String(v == null ? '' : v).replace(/\[\[|\]\]/g, ' ').replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[^\u0600-\u06FFA-Za-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 2);
+  const sw = norm(say);
+  if (sw.length < 3) return true;
+  const board = norm((label || '') + ' ' + (text || ''));
+  const bw = new Set(board.map((w) => w.slice(0, 4)));
+  if (!bw.size) return false;
+  const shared = sw.filter((w) => bw.has(w.slice(0, 4))).length;
+  return shared / sw.length >= 0.8 && sw.length <= Math.max(14, Math.round(board.length * 1.4));
 }
 function mnemonicKeywords(text) {
   const t = String(text == null ? '' : text).replace(/\[\[|\]\]/g, '');
@@ -775,6 +804,42 @@ function noteSayMatchesText(text, say) {
 }
 function readNoteAloud(text) {
   return 'تعالى نحفظها بحيلة بسيطة: ' + String(text == null ? '' : text).replace(/\[\[|\]\]/g, '').replace(/\s*=\s*/g, ' يعني ').trim();
+}
+
+// v6.21: the memory trick belongs RIGHT AFTER the list it helps to memorise, and its keywords must be the list's own words.
+// (the model used to put it at the end of the scene, and once wrote «موازن» on the board where the list says «خطط»)
+function placeAndFixMnemonics(board, bk) {
+  const stem = (w) => (sigWords(w)[0] || String(w || '')).replace(/[\u064B-\u065F\u0670\u0640]/g, '').slice(0, 4);
+  const isList = (b) => b && b.type !== 'note' && ((b.items && b.items.length >= 3) || (b.table && b.table.rows && b.table.rows.length >= 3));
+  const listWords = (b) => ((b.items || []).map((it) => (it.label || '') + ' ' + (it.text || '')).join(' ') + ' ' + (b.table ? b.table.rows.map((r) => r.join(' ')).join(' ') : '') + ' ' + (b.title || ''));
+  let guard = 0;
+  for (let ni = 0; ni < board.length && guard++ < 40; ni++) {
+    const n = board[ni];
+    if (!n || n.type !== 'note' || !/حيلة|للحفظ/.test(String(n.title || '')) || !n.text) continue;
+    const kws = mnemonicKeywords(n.text);
+    let best = -1, bestScore = -1;
+    board.forEach((b, bi) => {
+      if (bi === ni || !isList(b)) return;
+      const hay = listWords(b).replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+      const score = kws.filter((k) => hay.includes(stem(k))).length;
+      // best keyword overlap wins; on a tie the list closest BEFORE the note wins, then the closest after
+      const dist = bi < ni ? ni - bi : (ni - bi) * 4;
+      const rank = score * 1000 - Math.abs(dist) - (bi > ni ? 50 : 0);
+      if (rank > bestScore) { bestScore = rank; best = bi; }
+    });
+    if (best < 0) continue;
+    const list = board[best];
+    // (keywords are left as the model wrote them: they are shorthand like «خطط» for التخطيط, so auto-replacing them corrupts them)
+    // 2) move it directly after its list
+    const want = best < ni ? best + 1 : best;
+    if (ni !== want) {
+      board.splice(ni, 1);
+      board.splice(best < ni ? best + 1 : best, 0, n);
+      ni = -1; // rescan from the top; the note now sits next to its list so it will not move again
+    }
+    if (n.text && !noteSayMatchesText(n.text, n.say)) n.say = bk(readNoteAloud(n.text), 500);
+  }
+  return board;
 }
 
 const rowSayIsUsable = (t) => typeof t === 'string' && cleanSayText(t, 900).length >= 12;
@@ -1582,6 +1647,41 @@ export default {
           }
         } catch (_repairErr) { /* the deterministic per-row fallback below still reads every cell */ }
 
+        // ---- v6.21: items whose spoken line is missing, or only re-reads the board word for word, get a real teacher's
+        // explanation (one batched repair call). Without this the voice falls back to «label. text» read straight off the screen. ----
+        try {
+          const BOX = ['definition', 'info', 'warning', 'example', 'note', 'summary', 'question', 'steps', 'flow'];
+          const needItems = [];
+          rawScenes.forEach((sc, si) => {
+            const bd = sc && Array.isArray(sc.board) ? sc.board : [];
+            bd.forEach((blk, bi) => {
+              if (!blk || typeof blk !== 'object' || !BOX.includes(String(blk.type || '').toLowerCase())) return;
+              const its = Array.isArray(blk.items) ? blk.items : [];
+              if (its.length < 2) return;
+              its.forEach((it, ii) => {
+                if (!it || typeof it !== 'object' || !(it.label || it.text)) return;
+                const say = cleanSayText(it.say, 700);
+                if (!say || sayCopiesBoard(cleanSayText(it.label, 120), cleanSayText(it.text, 600), say)) {
+                  needItems.push({ id: si + '_' + bi + '_' + ii, it, label: cleanSayText(it.label, 120), text: cleanSayText(it.text, 600), block: cleanSayText(blk.title, 160), scene: String(sc.title || '') });
+                }
+              });
+            });
+          });
+          const ibatch = needItems.slice(0, 60);
+          if (ibatch.length) {
+            const ip =
+              'أنت أستاذ جامعي مصري بتشرح على سبورة بصوتك بالعامية المصرية. لكل بند أدناه اكتب say: كلام المدرس عن البند ده وحده (من 25 إلى 55 كلمة). ' +
+              'ابدأ باسم البند نفسه كما هو مكتوب (لا تقل «البند ده» ولا «النظام ده» من غير ما تسمّيه)، ثم اشرحه بكلامك مع سبب أو مثال بسيط من الحياة في مصر، ' +
+              'ولا تقرأ المكتوب حرفيًا ولا تكرره، ولا تضف رقمًا أو معلومة مش موجودة في البند. حافظ على المصطلح العلمي بالفصحى. نص عادي بدون markdown ولا كلمات إنجليزية. ' +
+              'أخرج JSON فقط: {"items":[{"id":"...","say":"..."}]}.\n\n' +
+              ibatch.map((t) => 'id: ' + t.id + '\nالمشهد: ' + t.scene + '\nاللوحة: ' + t.block + '\nاسم البند: ' + t.label + '\nالمكتوب: ' + t.text).join('\n\n');
+            const fixedI = await callGemini(env, [{ text: ip }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ITEM_SAY_SCHEMA, temperature: 0.4 });
+            const iById = {};
+            (fixedI && Array.isArray(fixedI.items) ? fixedI.items : []).forEach((z) => { if (z && z.id && typeof z.say === 'string') iById[String(z.id)] = z.say; });
+            ibatch.forEach((t) => { const got = cleanSayText(iById[t.id], 700); if (got.length >= 25) t.it.say = got; });
+          }
+        } catch (_itemRepairErr) { /* the naming fallback below still keeps every line tied to its item */ }
+
         result.scenes = rawScenes.slice(0, 30).map((x, i) => {
           x = x && typeof x === 'object' ? x : {};
           const title = clean(x.title || ('النقطة ' + (i + 1)));
@@ -1702,6 +1802,7 @@ export default {
               });
               board = out;
             }
+            board = placeAndFixMnemonics(board, bk);
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
             board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table && b.row_say && b.row_say.length) b.row_say.forEach((t) => beats.push(t)); else if (b.table || b.fill) beats.push(b.say2); });
