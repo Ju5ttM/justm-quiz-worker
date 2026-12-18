@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.19-audit-cache';
+const BUILD_VERSION = 'v6.20-named-items';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,29 +252,6 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-// v33: deterministic safety nets for things the model sometimes ignores (it follows the prompt only most of the time).
-function arNorm(v) {
-  return String(v == null ? '' : v).replace(/\[\[|\]\]/g, '').replace(/[\u064B-\u0652\u0640]/g, '')
-    .replace(/[إأآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
-    .replace(/^[\d\u0660-\u0669]+\s*[.)\-]*\s*/, '')
-    .replace(/[\[\]«»"'“”.,،؛:!؟?()\-–—_*=]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-function arStem(w) { return String(w || '').replace(/^(وال|بال|كال|فال|لل|ال)/, ''); }
-function arKey(w) { w = arStem(w); return w.length > 3 ? w.slice(0, w.length - 1) : w; }
-// does the spoken line say the item's NAME near its start? (first two meaningful words of the label)
-function sayNamesLabel(say, label) {
-  const words = arNorm(label).split(' ').map(arStem).filter((w) => w.length >= 2).slice(0, 2);
-  if (!words.length) return true;
-  const head = arNorm(say).slice(0, 170);
-  return words.every((w) => head.indexOf(arKey(w)) >= 0);
-}
-// the narrator must say the name first ("نظام الموازنات التخطيطية. ده نظام..."), never "النظام ده غرضه كذا" with no name
-function ensureNamed(say, label) {
-  const sy = String(say || '').trim();
-  const lb = String(label || '').replace(/\[\[|\]\]/g, '').replace(/^[\d\u0660-\u0669]+\s*[.)\-]+\s*/, '').trim().slice(0, 90);
-  if (!sy || !lb || sayNamesLabel(sy, lb)) return sy;
-  return lb.replace(/[.:،؛!؟?]+$/, '') + '. ' + sy;
-}
 const PROMPT_VERSIONS = { video_script: '5', video_explain: '32', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
@@ -700,7 +677,7 @@ async function reviewScenesAgainstSource(env, scenes, sourceText) {
   const src = String(sourceText || '').trim();
   if (!src || !Array.isArray(scenes) || !scenes.length) return { scenes, applied: 0 };
   const strings = [];
-  const skipReviewBlk = (b) => !!(b && /حيلة/.test(String(b.title || ''))); scenes.forEach((sc, i) => { const arr = []; const boardForReview = Array.isArray(sc.board) ? sc.board.filter((b) => !skipReviewBlk(b)) : sc.board; collectBoardStrings({ title: sc.title, on_screen: sc.on_screen, bullets: sc.bullets, board: boardForReview, table: sc.table }, arr, ''); arr.forEach((t) => strings.push('[' + (i + 1) + '] ' + t)); });
+  scenes.forEach((sc, i) => { const arr = []; collectBoardStrings({ title: sc.title, on_screen: sc.on_screen, bullets: sc.bullets, board: sc.board, table: sc.table }, arr, ''); arr.forEach((t) => strings.push('[' + (i + 1) + '] ' + t)); });
   if (!strings.length) return { scenes, applied: 0 };
   const prompt =
     'أنت مراجع لغوي وعلمي دقيق. قارن النص المكتوب على سبورة فيديو تعليمي (القائمة الثانية) بنص المحاضرة الأصلي (القائمة الأولى)، وأخرج التصحيحات الضرورية فقط كأزواج {find, replace}. ' +
@@ -758,6 +735,46 @@ function tableRowSayFallback(headers, row) {
   }
   const line = [name, bits.join('. ')].filter(Boolean).join('. ');
   return line || 'ننتقل للصف التالي';
+}
+
+// ---- v6.20: the voice must NAME what it explains, and a memory trick must be spoken exactly as it is written ----
+const NAME_STOP = new Set(['نظام', 'مكونات', 'تعريف', 'مفهوم', 'أنواع', 'انواع', 'بند', 'خطوة', 'الخطوة', 'الأول', 'الثاني', 'الثالث']);
+function sigWords(label) {
+  return String(label == null ? '' : label)
+    .replace(/\[\[|\]\]/g, ' ')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[^\u0600-\u06FFA-Za-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.replace(/^(وال|بال|لل|ال|و)(?=.{3,})/, ''))
+    .filter((w) => w.length >= 3 && !NAME_STOP.has(w) && !/^\d+$/.test(w));
+}
+// If the spoken line never mentions its item (it says "this system aims at..."), put the item's name in front of it.
+function ensureNamed(label, say) {
+  const ws = sigWords(label).slice(0, 3);
+  const sn = String(say == null ? '' : say).replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+  if (!ws.length || !sn.trim()) return say;
+  // a name of two or more words counts as said only if at least two of its words are said (one shared word like «مسؤول» is not enough)
+  const hits = ws.filter((w) => sn.includes(w.slice(0, Math.min(w.length, 4)))).length;
+  if (hits >= Math.min(2, ws.length)) return say;
+  const name = String(label).replace(/\[\[|\]\]/g, '').replace(/^[\s\d٠-٩.\-–—)(:،]+/, '').trim();
+  return name ? name + '. ' + say : say;
+}
+function mnemonicKeywords(text) {
+  const t = String(text == null ? '' : text).replace(/\[\[|\]\]/g, '');
+  const eq = t.indexOf('=');
+  if (eq < 0) return [];
+  const left = t.slice(0, eq), colon = left.lastIndexOf(':');
+  return (colon >= 0 ? left.slice(colon + 1) : left).split(/[،,;؛]/).map((w) => w.trim()).filter((w) => w.length >= 2).slice(0, 8);
+}
+// every keyword written on the board must be said (a board saying "موازن" while the voice says "خطط" confuses the student)
+function noteSayMatchesText(text, say) {
+  const kws = mnemonicKeywords(text);
+  if (kws.length < 2) return true;
+  const sn = String(say == null ? '' : say).replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+  return kws.every((k) => { const w = sigWords(k)[0] || k; return sn.includes(w.slice(0, Math.min(w.length, 4))); });
+}
+function readNoteAloud(text) {
+  return 'تعالى نحفظها بحيلة بسيطة: ' + String(text == null ? '' : text).replace(/\[\[|\]\]/g, '').replace(/\s*=\s*/g, ' يعني ').trim();
 }
 
 const rowSayIsUsable = (t) => typeof t === 'string' && cleanSayText(t, 900).length >= 12;
@@ -1385,11 +1402,10 @@ export default {
         // v6.5: the scene count is a CEILING driven by topics, not a quota driven by page count. Related material
         // (e.g. bank types + what each does + why they matter) is told to live in ONE scene so the finished video
         // does not feel chopped into small clips.
-        const minScenes = (partTotal === 1 && (text.length > 4000 || images.length >= 6)) ? Math.min(5, Math.max(2, Math.floor(text.length / 4500), Math.floor(images.length / 3))) : 1;
         const countRule = hasTarget && partTotal === 1
-          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة: بحد أدنى ' + minScenes + ' مشاهد وبحد أقصى ' + Math.max(minScenes, sceneTarget) + ' مشاهد؛ لا تضغط محاضرة طويلة في مشهد واحد.')
+          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد؛ لو المواضيع أقل فاكتب أقل ولا تقطّع موضوعًا لتبلغ هذا العدد.')
           : partTotal > 1
-          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، من ' + Math.max(1, Math.min(2, sceneTarget)) + ' إلى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها.')
+          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، بحد أقصى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها؛ لو أقل فاكتب أقل.')
           : 'اجعل عدد المشاهد حسب عدد المواضيع الكبرى (غالبًا من 4 إلى 10) ولا تقطّع الموضوع الواحد.';
         // v6.6: theory used to be dumped as one long paragraph on the board with a single 30-80 word spoken beat, so the
         // narrator skimmed it. Long theory is now split into several boards / items, each with its own spoken beat.
@@ -1403,12 +1419,12 @@ export default {
         const listRule = 'قاعدة المكتوب والمنطوق (مهمة جدًا): أي تعداد في المصدر (مراحل، خطوات، أنواع، عيوب، شروط، وظائف...) يُكتب على السبورة كاملًا: كـ items لكل عنصر منها label وtext وsay، أو كلوحة flow لو مراحل متسلسلة من 3 إلى 6 (مثل مراحل تطور النقود: كل مرحلة عقدة). ' +
           'ممنوع لوحة تكتب جملة عامة مثل «مراحل تطور النقود» ثم تُحكى المراحل شفويًا دون كتابتها، وممنوع أن تذكر في say أسماء البنود أو تفاصيلها قبل أن تظهر على السبورة. ' +
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
-          'وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
-          'قاعدة ذكر الاسم (إلزامية): في بداية say لأي item وفي بداية كل عنصر في row_say، لازم تنطق اسم العنصر (label أو العمود الأول في الجدول) صراحةً بالاسم الأول قبل ما تشرحه. ممنوع تبدأ بضمير مبهم زي «النظام ده غرضه كذا» أو «النوع ده» قبل ما تقول اسمه. الممنوع هو قراءة الشرح المكتوب حرفيًا، مش نطق الاسم. قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
+          'وكل say لبند أو صف يبدأ بذكر اسمه نصًا قبل شرحه (اسم النظام أو الخطوة أو الصف نفسه)، ولا تقل «النظام ده» أو «الخطوة دي» من غير ما تسمّيه، لأن الطالب يسمع الصوت ويشوف الاسم على الشاشة ويحتاج يربط بينهم. وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
+          'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
           'قاعدة الدقة (مهمة): كل كلمة تكتبها على السبورة (عناوين، تعريفات، خلايا جداول) تُنسخ من المصدر بحروفها وهمزاتها كما هي، وراجع كل مصطلح اقتصادي أو علمي حرفًا بحرف قبل ما تكتبه (مثل العائد، الائتمان، الأثمان، الندرة النسبية)، وممنوع أي حرف زائد أو ناقص أو مقلوب. ' +
           'وفي حقول say فقط (مش على السبورة) شكّل بالحركات المصطلحات اللي ممكن تتنطق غلط، مثل: النُّدرة النِّسبيّة، العَائد، السُّيولة. ولا تكتب أي كلمة إنجليزية داخل say؛ اكتب المصطلح الإنجليزي بنطقه العربي أو اذكر معناه العربي بس. ' +
           'الإضافات التعليمية (مهمة، وتُحسب خارج حد الـ130 كلمة المكتوبة): (1) مثال مصري: في say الخاص بكل تعريف أو بند رئيسي أضف جملة أو جملتين بمثال من الحياة اليومية في مصر (جنيه، سعر، مرتب، بنك، سوق، مصاريف البيت) يوضح الفكرة، دون أرقام غير موجودة في المصدر. ' +
-          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر، أضف لوحة type=\"note\" عنوانها «حيلة للحفظ» وضعها داخل board فورًا ومباشرةً بعد لوحة القائمة أو المخطط المخصص لها (ممنوع تأخيرها لآخر المشهد عند «غلطة شائعة» و«سؤال سريع»). اكتب الحيلة أو الاختصار في text بنفس الكلمات التي ستنطقها في say حرفيًا (ممنوع كتابة صياغة في text وصياغة مختلفة في say)، ثم اشرح في say معنى كل كلمة فيها. لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
+          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف مباشرة بعد لوحة القائمة (وقبل أي لوحة تليها، وليس في آخر المشهد) لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay يقول نفس كلمات الحيلة المكتوبة حرفيًا ثم يشرحها (حتى 30 كلمة)، ولا تغيّر أي كلمة بين المكتوب والمنطوق؛ لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
           '(3) غلطة شائعة: في آخر كل مشهد مهم أضف لوحة type=\"warning\" عنوانها «غلطة شائعة في الامتحان» وbadge «مهم للامتحان» وtext سطر أو سطرين (حتى 25 كلمة) عن خلط شائع بين مفهومين أو شرط ينساه الطالب، مبنية على ما في المصدر فقط. ' +
           '(4) سؤال سريع: في آخر المشهد أضف لوحة type=\"question\" عنوانها «سؤال سريع» وtext سؤال واحد قصير من المصدر، ومعها items فيها عنصر واحد label «الإجابة» وtext الإجابة المختصرة من المصدر، وsay اللوحة تقول «فكّر ثانية.. وتعالى نشوف الإجابة» وsay العنصر يقول الإجابة ويشرحها. ' +
           'لوحات (2) و(3) و(4) زيادة على الحد الأقصى للوحات المشهد ولا تُحسب منه. ' +
@@ -1644,18 +1660,19 @@ export default {
                 blk.items = (Array.isArray(b0.items) ? b0.items : []).slice(0, 8).map((it) => {
                   it = it && typeof it === 'object' ? it : { label: String(it || '') };
                   const eq = bk(it.eq, 140);
-                  return { ...(bico(it.icon) ? { icon: bico(it.icon) } : {}), label: bkh(it.label, 120), text: cutAtWord(bkh(it.text, 600), 450), ...(eq ? { eq } : {}), say: ensureNamed(bk(it.say, 700), it.label) };
+                  return { ...(bico(it.icon) ? { icon: bico(it.icon) } : {}), label: bkh(it.label, 120), text: cutAtWord(bkh(it.text, 600), 450), ...(eq ? { eq } : {}), say: bk(it.say, 700) };
                 }).filter((it) => it.label || it.text || it.eq);
               }
               // beats: block start, then (items | table window)
               blk.say = say || bk(blk.title || blk.text || blk.formula, 300) || 'ننتقل للنقطة التالية';
+              if (blk.type === 'note' && blk.text && !noteSayMatchesText(blk.text, blk.say)) blk.say = bk(readNoteAloud(blk.text), 500);
               parts.push(blk.say);
               if (blk.items && blk.items.length) {
-                blk.items.forEach((it) => { it.say = it.say || bk((it.label ? it.label + ': ' : '') + (it.text || it.eq), 500); parts.push(it.say); });
+                blk.items.forEach((it) => { it.say = it.say || bk((it.label ? it.label + ': ' : '') + (it.text || it.eq), 500); if (blk.items.length >= 2 && it.label) it.say = ensureNamed(it.label, it.say); parts.push(it.say); });
               } else if (blk.table) {
                 // v6.4: one beat per table row (the app reveals each row while its line is spoken)
                 const rsIn = Array.isArray(b0.row_say) ? b0.row_say : [];
-                blk.row_say = blk.table.rows.map((r, ri) => (rowSayIsUsable(rsIn[ri]) ? ensureNamed(bk(rsIn[ri], 700), r[0]) : '') || tableRowSayFallback(blk.table.headers, r));
+                blk.row_say = blk.table.rows.map((r, ri) => ensureNamed(r[0], (rowSayIsUsable(rsIn[ri]) ? bk(rsIn[ri], 700) : '') || tableRowSayFallback(blk.table.headers, r)));
                 blk.row_say.forEach((t) => parts.push(t));
               } else if (blk.fill) {
                 blk.say2 = bk(b0.say2, 1200) || 'ونراجع بيانات الجدول بالتفصيل.';
@@ -1684,33 +1701,6 @@ export default {
                 out.push(b);
               });
               board = out;
-            }
-            // v33: «حيلة للحفظ» must sit right after the list it belongs to, and what is SAID must be what is WRITTEN
-            {
-              const isMn = (b) => b && b.type === 'note' && /حيل[ةه]/.test(String(b.title || ''));
-              const listLike = (b) => b && !isMn(b) && ((b.items && b.items.length >= 3) || b.type === 'flow' || (b.table && b.table.rows && b.table.rows.length >= 3));
-              const mi = board.findIndex(isMn);
-              if (mi >= 0) {
-                const mn = board[mi];
-                const mw = new Set(arNorm(mn.text).split(' ').filter((w) => arStem(w).length >= 3).map(arKey));
-                let best = -1, bestScore = -1;
-                board.forEach((b, j) => {
-                  if (j === mi || !listLike(b)) return;
-                  const hay = arNorm([b.title, b.text].concat((b.items || []).map((it) => it.label + ' ' + it.text)).concat(b.table ? b.table.rows.map((r) => r.join(' ')) : []).join(' '));
-                  let sc = 0; mw.forEach((w) => { if (hay.indexOf(w) >= 0) sc++; });
-                  if (sc > bestScore || (sc === bestScore && j < mi)) { best = j; bestScore = sc; }
-                });
-                if (best >= 0 && best + 1 !== mi) {
-                  const target = board[best];
-                  board.splice(mi, 1);
-                  board.splice(board.indexOf(target) + 1, 0, mn);
-                }
-                const kws = []; String(mn.text || '').replace(/\[\[(.+?)\]\]/g, (m, a) => { kws.push(a); return m; });
-                const saidN = arNorm((mn.say || '') + ' ' + (mn.items || []).map((it) => it.say).join(' '));
-                if (kws.length && !kws.every((k) => saidN.indexOf(arKey(arNorm(k).split(' ')[0])) >= 0)) {
-                  mn.say = bk('حيلة للحفظ: ' + String(mn.text).replace(/\s*=\s*/g, '، يعني '), 900);
-                }
-              }
             }
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
