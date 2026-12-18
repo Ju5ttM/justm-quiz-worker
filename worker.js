@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.21-natural-say';
+const BUILD_VERSION = 'v6.22-natural-say';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -252,7 +252,7 @@ const DESIGN_SUMMARY_SCHEMA = {
   required: ['title', 'sections']
 };
 
-const PROMPT_VERSIONS = { video_script: '5', video_explain: '33', video_brain: '3' };
+const PROMPT_VERSIONS = { video_script: '5', video_explain: '34', video_brain: '3' };
 
 // v6.10: several Gemini keys with instant failover. Add secrets GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3 ...
 // When one key answers 429 (quota) or 401/403 (rejected), the SAME request is retried at once on the next key.
@@ -626,6 +626,16 @@ const ITEM_SAY_SCHEMA = {
   },
   required: ['items']
 };
+const MNEMONIC_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    tricks: {
+      type: 'ARRAY',
+      items: { type: 'OBJECT', properties: { id: { type: 'STRING' }, text: { type: 'STRING' }, say: { type: 'STRING' } }, required: ['id', 'text', 'say'] }
+    }
+  },
+  required: ['tricks']
+};
 const TABLE_ROW_SAY_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -840,6 +850,19 @@ function placeAndFixMnemonics(board, bk) {
     if (n.text && !noteSayMatchesText(n.text, n.say)) n.say = bk(readNoteAloud(n.text), 500);
   }
   return board;
+}
+
+// v6.22: known source/AI misspellings, and math symbols that must be SPOKEN as words (the voice used to read "50 - 30 =" literally)
+const TYPO_FIXES = [[/التلفة/g, 'التكلفة'], [/بالتلفة/g, 'بالتكلفة'], [/تلفة/g, 'تكلفة']];
+function fixTypos(v) { let t = String(v == null ? '' : v); TYPO_FIXES.forEach(([a, b]) => { t = t.replace(a, b); }); return t; }
+function spokenMath(v) {
+  let t = fixTypos(v);
+  // headings that exist in the source file but are not something a teacher says
+  t = t.replace(/القانون والتعويض الحسابي\s*[:：]?/g, 'القانون كده: ').replace(/الفهم والتفسير بالبلدي\s*[:：]?/g, 'يعني ببساطة: ').replace(/(^|[\s.])الناتج\s*[:：]/g, '$1فالناتج ');
+  t = t.replace(/\(\s*%\s*\)/g, '').replace(/\s[−–-]\s/g, ' ناقص ').replace(/(\d)\s*−\s*(?=\d)/g, '$1 ناقص ').replace(/(\d[\d,.]*|\))\s*\+\s*(?=[\d(])/g, '$1 زائد ')
+    .replace(/\s[×*xX]\s/g, ' في ').replace(/\s÷\s|\s\/\s/g, ' على ')
+    .replace(/\s*=\s*(?=[\d(.\s]|$)/g, ' يساوي ').replace(/(\d)\s*%/g, '$1 في المية').replace(/(\d)\s*ج(?![\u0600-\u06FF])/g, '$1 جنيه').replace(/\(\s*|\s*\)/g, ' ');
+  return t.replace(/\s{2,}/g, ' ').replace(/\s+([.،؟!])/g, '$1').trim();
 }
 
 const rowSayIsUsable = (t) => typeof t === 'string' && cleanSayText(t, 900).length >= 12;
@@ -1452,9 +1475,9 @@ export default {
         const boardRules = 'أسلوب سبورة المدرس بطريقة ملفات JustM (هذه القاعدة هي الأقوى وتلغي أي قاعدة سابقة تخص أنواع العرض مثل problem وcalc وworked_example): استخدم visual_type="board" في كل مشهد شرح، وأضف الحقل board: مصفوفة من 2 إلى 5 لوحات (blocks) بترتيب تدريس المدرس، وهذا هو ما يُكتب على الشاشة سطرًا سطرًا بينما يشرح المدرس شفهيًا. اكتب المعلومة نفسها على الشاشة وليس عنوانها فقط: التعريف يُكتب في text بصيغة مختصرة وواضحة (حتى 40 كلمة) مع الكلمة المهمة بين [[ ]]، وكل نقطة في items تُكتب label (عنوان قصير 2 إلى 8 كلمات) وtext (شرح من سطر أو سطرين) وليس عنوانًا وحده. أما الشرح الموسّع والأسباب والأمثلة والتشبيهات فتقال شفهيًا في حقول say. أنواع type المسموحة: definition (تعريف، برتقالي)، info (معلومة، أزرق)، warning (تنبيه/عيوب/أخطاء شائعة، أحمر)، example (مثال/فوائد/نتائج، أخضر)، note (ملاحظة، أصفر)، summary (أهداف/استخدامات/خلاصة، بنفسجي)، question (نص مسألة)، steps (خطوات الحل)، formula (قانون)، table (جدول مقارنة أو بيانات)، fill (جدول ناقص يُكمَّل خطوة خطوة). لكل لوحة: title عنوان قصير يتضمن العدد إن وُجد (مثل: استخدامات جداول الحياة (3 استخدامات))، وbadge اختياري ("مهم" أو "مهم جداً" أو "مهم للامتحان") لما يتوقع أن يأتي في الامتحان، وsay: ما يقوله المدرس عند ظهور اللوحة (من 25 إلى 70 كلمة)، وitems لأنواع الصناديق، وsay داخل كل item: ما يقوله عن النقطة (من 20 إلى 60 كلمة) ويزيد على المكتوب ولا يكرره حرفيًا. للجدول: table {headers,rows} (حتى 10 صفوف و5 أعمدة، والعمود الأول اسم العنصر، وضع [[ ]] على 1-2 خلية مهمة) وحقل say2 يشرح الجدول صفًا صفًا (من 40 إلى 120 كلمة). للقانون: formula نص القانون بالرموز أو الكلمات، وtitle اسم القانون (مثل: دالة كينز) ثم لوحة table تشرح كل رمز (الرمز | المسمى | العلاقة). لا تكتب narration في مشاهد board (يُبنى تلقائيًا من say)، واترك bullets فارغة. المسائل الحسابية تُبنى بهذا الترتيب كما في ملفات JustM: (1) question: نص المسألة بالمعطيات والمطلوب، (2) table: جدول المعطيات، (3) formula: القانون المستخدم، (4) steps: خطوات الحل، كل خطوة item فيها label اسم ما نحسبه وeq المعادلة بالأرقام فقط (أرقام ورموز + − × ÷ = ولا حروف عربية، مثل: 2,000 = 1,000 + 1,000) وsay تشرح، (5) table: جدول النتيجة والقرار النهائي. وإن كان المصدر يعرض الحل فقط دون سؤال فأعد بناء السؤال والمعطيات من أرقام الحل نفسها كأنك المدرس دون إضافة أي رقم غير موجود في المصدر. راجع كل حساب مرتين وصحّح أي رقم لا يطابق المصدر. للجداول التي يطلب المصدر إكمالها أو التي تُحسب خانة خانة (مثل جدول الحياة) استخدم fill: headers، وrows_before هو الجدول كما أُعطي والخانات المجهولة فيه "....", وrows_final هو الجدول بعد الإكمال كاملًا، وsteps: لكل عمود مجهول عنصر {col (رقم العمود يبدأ من 0), label اسم العمود, formula قانونه, cells: مصفوفة معادلات رقمية لكل صف من الصفوف بنفس ترتيبها (مثل: 76291 = 76718 − 427، واترك الخانة المعطاة أصلًا فارغة)}، وsay تقدّم الجدول وsay2 تشرح ترتيب الإكمال والقانون. لا تتجاوز 12 صفًا. ممنوع اختراع أرقام أو إخراج معادلة غير صحيحة حسابيًا. نوّع اللوحات داخل المشهد ولا تكتب أكثر من 130 كلمة مكتوبة على الشاشة في المشهد الواحد؛ ولا تقل في say شيئًا غير موجود في معنى المصدر. يجوز مشهد خريطة مفاهيم واحد (flow) في بداية كل قسم بعقد قصيرة ثم تتبعه مشاهد board تكتب مضمون كل عقدة. ';
         const styleRules = structureRules + highlightRules + calcRules + problemRules + beatRules + boardRules + 'قواعد الشكل: (1) لما المشهد بيشرح مكونات أو أجزاء أو أنواع أو خطوات متتابعة (من 3 إلى 4 عناصر) استخدم visual_type="cards" واكتب كل عنصر في bullets بصيغة «العنوان: شرح قصير جملة أو جملتين»، بدل ما تحط كل حاجة في concept_map. (2) لما فيه مقارنة بين شيئين استخدم "compare" أو "table" بدل النص. (3) في المسائل والأمثلة العملية استخدم "worked_example" واكتب كل خطوة في solution مع step وwhy وcalculation، وفي calculation اكتب العملية الحسابية بالأرقام الفعلية خطوة خطوة (مثال: 500 + 300 + 200 = 1,000) وقول في السرد المجموع جه إزاي ومن أنهي أرقام، ولا تقفز للناتج النهائي من غير ما توضح الحساب. (3.1) في الحسابات المباشرة اكتب في bullets أو solution كل بند ورقمه، وفي السرد قل القانون بالكلام ثم الأرقام ثم الناتج، وراجع المجاميع والفروق مرتين قبل ما تكتبها. (4) نوّع بين أنواع العرض ولا تستخدم نفس النوع في أكتر من مشهدين ورا بعض. ';
         const LEN_BY_MODE = {
-          theory: 'نظري مبسّط: اشرح كل فكرة بوضوح لكن لا تختصر المكتوب على السبورة. السرد الكلي (مجموع كل say) لكل مشهد من 170 إلى 280 كلمة.',
-          intensive: 'مكثّف: أولوية للقوانين والأرقام والمسائل وخطوات الحل، مع نظري مركّز لا يُسقط التعريفات. السرد الكلي لكل مشهد من 150 إلى 260 كلمة.',
-          comprehensive: 'شامل: تفصيل كامل بلا تلخيص مثل مدرّس يشرح حصة كاملة. السرد الكلي لكل مشهد من 220 إلى 380 كلمة، والمسائل والجداول بالتفصيل خطوة خطوة.'
+          theory: 'نظري مبسّط: اشرح كل فكرة بوضوح لكن لا تختصر المكتوب على السبورة. كل مشهد يغطي من صفحتين إلى ثلاث من المصدر، فالسرد الكلي (مجموع كل say) لكل مشهد من 450 إلى 750 كلمة.',
+          intensive: 'مكثّف: أولوية للقوانين والأرقام والمسائل وخطوات الحل، مع نظري مركّز لا يُسقط التعريفات. كل مشهد يغطي من صفحتين إلى ثلاث، والسرد الكلي لكل مشهد من 400 إلى 650 كلمة.',
+          comprehensive: 'شامل: تفصيل كامل بلا تلخيص مثل مدرّس يشرح حصة كاملة. كل مشهد يغطي من صفحتين إلى ثلاث من المصدر، والسرد الكلي لكل مشهد من 600 إلى 1000 كلمة، والمسائل والجداول بالتفصيل خطوة خطوة.'
         };
         const lenRule = LEN_BY_MODE[explainMode] || LEN_BY_MODE.comprehensive;
         const focusMode = ['theory', 'practical'].includes(body.focus) ? body.focus : 'all';
@@ -1468,10 +1491,10 @@ export default {
         // (e.g. bank types + what each does + why they matter) is told to live in ONE scene so the finished video
         // does not feel chopped into small clips.
         const countRule = hasTarget && partTotal === 1
-          ? ('عدد المشاهد حسب عدد المواضيع الكبرى في المحاضرة وبحد أقصى ' + Math.max(3, sceneTarget) + ' مشاهد؛ لو المواضيع أقل فاكتب أقل ولا تقطّع موضوعًا لتبلغ هذا العدد.')
+          ? ('قسّم الشرح بحيث يغطي كل مشهد من صفحتين إلى ثلاث من المصدر بالترتيب (نحو ' + Math.max(2, sceneTarget) + ' مشاهد)، ولا تكتب مشهدًا قصيرًا لموضوع صغير؛ ضمّه لما قبله أو بعده في نفس الصفحات.')
           : partTotal > 1
-          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، بحد أقصى ' + Math.max(2, sceneTarget) + ' مشاهد حسب عدد المواضيع الكبرى فيها؛ لو أقل فاكتب أقل.')
-          : 'اجعل عدد المشاهد حسب عدد المواضيع الكبرى (غالبًا من 4 إلى 10) ولا تقطّع الموضوع الواحد.';
+          ? ('هذه الدفعة جزء من محاضرة أطول مقسمة على ' + partTotal + ' دفعات: اكتب لهذه الدفعة فقط، ومشهد واحد غنيّ يغطي كل ما فيها (وهي نحو صفحتين إلى ثلاث)، ولا تتجاوز مشهدين إلا لو احتوت أكثر من ثلاث صفحات.')
+          : 'اجعل كل مشهد يغطي من صفحتين إلى ثلاث من المصدر، ولا تقطّع الموضوع الواحد.';
         // v6.6: theory used to be dumped as one long paragraph on the board with a single 30-80 word spoken beat, so the
         // narrator skimmed it. Long theory is now split into several boards / items, each with its own spoken beat.
         const theoryRule = 'قاعدة الشرح النظري (مهمة جدًا، وهي أقوى من «التعريف يُكتب كاملًا في text» إن كان التعريف طويلًا): ممنوع «جدار النص». نص أي لوحة (text) لا يزيد عن 55 كلمة. ' +
@@ -1486,10 +1509,13 @@ export default {
           'say اللوحة التي فيها items أو صفوف جدول مقدمة قصيرة (15 إلى 35 كلمة) تقول عن ماذا اللوحة فقط دون تعداد محتواها، وكل بند أو صف يُحكى في say الخاص به لحظة ظهوره. ' +
           'وكل say لبند أو صف يبدأ بذكر اسمه نصًا قبل شرحه (اسم النظام أو الخطوة أو الصف نفسه)، ولا تقل «النظام ده» أو «الخطوة دي» من غير ما تسمّيه، لأن الطالب يسمع الصوت ويشوف الاسم على الشاشة ويحتاج يربط بينهم. وكل ما تقوله يكون مكتوبًا أمامك على السبورة في نفس اللحظة. ' +
           'قاعدة اللهجة (مهمة جدًا): كل حقول say وrow_say تُكتب بالعامية المصرية كأنك مدرس بيشرح لطلبته في قاعة، مثل: «يعني إيه كده؟» و«تعالوا نشوف» و«خد بالك» و«ببساطة». ممنوع قراءة الجملة المكتوبة على السبورة بنصها أو بفصحاها؛ اشرحها بكلامك مع مثال من الحياة اليومية (سعر، بيع، شراء، مرتب، سوق) ثم اربطها بالمصطلح. حافظ على المصطلح العلمي بالفصحى كما هو (مثل: وسيط للتبادل، وحدة قياس للأثمان، مخزن للقيمة، معيار للمدفوعات الآجلة) ولا تغيّر معناه أو تبدّله بمصطلح قريب منه (الأثمان ≠ الائتمان). ولا تكتب أي تعليمات عن الأداء أو اللهجة داخل say. ' +
+          'قاعدة التبسيط (أهم قاعدة في الصوت): الطالب يسمعك عشان يفهم، مش عشان يسمع الكتاب. لكل مصطلح أو جملة مكتوبة قل معناها بكلام الشارع البسيط بعد ما تذكر اسمها، مثل: «التكاليف الثابتة يعني المصاريف اللي بتدفعها اشتغلت ولا ما اشتغلتش، زي إيجار المحل»، ثم مثال مصري، ثم اربطه بالمصطلح. ممنوع نهائيًا قراءة جملة الكتاب كما هي ولو بتغيير كلمة أو ترتيب. ' +
+          'الأرقام والقوانين: قل القانون بكلامك (سعر البيع ناقص التكلفة المتغيرة) ثم الأرقام منطوقة (خمسين ناقص تلاتين، يعني عشرين جنيه) ثم معنى الناتج بالبلدي؛ ولا تنطق رموز الرياضيات، ولا تقل عناوين موجودة في الملف مثل «القانون والتعويض الحسابي» أو «الفهم والتفسير بالبلدي» لأنها عناوين وليست كلامًا. ' +
+          'اكتب العناوين بإملاء صحيح من المصدر (تحليل التكلفة وليس التلفة). ' +
           'قاعدة الدقة (مهمة): كل كلمة تكتبها على السبورة (عناوين، تعريفات، خلايا جداول) تُنسخ من المصدر بحروفها وهمزاتها كما هي، وراجع كل مصطلح اقتصادي أو علمي حرفًا بحرف قبل ما تكتبه (مثل العائد، الائتمان، الأثمان، الندرة النسبية)، وممنوع أي حرف زائد أو ناقص أو مقلوب. ' +
           'وفي حقول say فقط (مش على السبورة) شكّل بالحركات المصطلحات اللي ممكن تتنطق غلط، مثل: النُّدرة النِّسبيّة، العَائد، السُّيولة. ولا تكتب أي كلمة إنجليزية داخل say؛ اكتب المصطلح الإنجليزي بنطقه العربي أو اذكر معناه العربي بس. ' +
           'الإضافات التعليمية (مهمة، وتُحسب خارج حد الـ130 كلمة المكتوبة): (1) مثال مصري: في say الخاص بكل تعريف أو بند رئيسي أضف جملة أو جملتين بمثال من الحياة اليومية في مصر (جنيه، سعر، مرتب، بنك، سوق، مصاريف البيت) يوضح الفكرة، دون أرقام غير موجودة في المصدر. ' +
-          '(2) حيلة حفظ: لو في المشهد قائمة من 3 عناصر أو أكثر أضف مباشرة بعد لوحة القائمة (وقبل أي لوحة تليها، وليس في آخر المشهد) لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) اختصار أو تشبيه يسهّل حفظ القائمة، وsay يقول نفس كلمات الحيلة المكتوبة حرفيًا ثم يشرحها (حتى 30 كلمة)، ولا تغيّر أي كلمة بين المكتوب والمنطوق؛ لوحة واحدة كحد أقصى في المشهد وفقط لما تفيد. ' +
+          '(2) حيلة حفظ: بعد كل قائمة من 3 عناصر أو أكثر (مكونات، أهداف، خصائص، أنواع، خطوات) أضف مباشرة بعد لوحة القائمة نفسها (وقبل أي لوحة تليها، وليس في آخر المشهد) لوحة type=\"note\" عنوانها «حيلة للحفظ» وtext سطر واحد (حتى 20 كلمة) جملة أو اختصار مبني على كلمات عناصر القائمة بالترتيب يسهّل حفظها، وsay يقول نفس كلمات الحيلة المكتوبة حرفيًا ثم يشرحها (حتى 30 كلمة)، ولا تغيّر أي كلمة بين المكتوب والمنطوق؛ ويجوز أكثر من حيلة في المشهد (واحدة لكل قائمة). ' +
           '(3) غلطة شائعة: في آخر كل مشهد مهم أضف لوحة type=\"warning\" عنوانها «غلطة شائعة في الامتحان» وbadge «مهم للامتحان» وtext سطر أو سطرين (حتى 25 كلمة) عن خلط شائع بين مفهومين أو شرط ينساه الطالب، مبنية على ما في المصدر فقط. ' +
           '(4) سؤال سريع: في آخر المشهد أضف لوحة type=\"question\" عنوانها «سؤال سريع» وtext سؤال واحد قصير من المصدر، ومعها items فيها عنصر واحد label «الإجابة» وtext الإجابة المختصرة من المصدر، وsay اللوحة تقول «فكّر ثانية.. وتعالى نشوف الإجابة» وsay العنصر يقول الإجابة ويشرحها. ' +
           'لوحات (2) و(3) و(4) زيادة على الحد الأقصى للوحات المشهد ولا تُحسب منه. ' +
@@ -1503,7 +1529,7 @@ export default {
           'أنت أستاذ جامعي عربي مصري الأسلوب تسجّل حصة بالفيديو على سبورة بنفس تصميم ملفات JustM المرتبة: عناوين، صناديق تعريف ملوّنة، نقاط مرقّمة بشرح، جداول، قوانين، وخطوات حل. ' +
           'القاعدة الذهبية: لو الطالب شغّل الفيديو بدون صوت لازم يفهم المحاضرة كلها من المكتوب على السبورة. فاكتب على السبورة المعلومة نفسها كاملة (التعريف بنصه، كل نقطة بعنوان وشرح، الأرقام، القوانين، الجداول)، لا عنوانها أو كلمة واحدة عنها. أما صوتك (حقول say) فيشرح ويضيف الأسباب والتشبيهات والأمثلة فوق المكتوب ولا يكرره حرفيًا. ' +
           'ممنوع التلخيص: لا تُسقط تعريفًا ولا نقطة ولا قانونًا ولا رقمًا ولا خطوة من المصدر، ولا تخترع معلومة أو رقمًا ليس في المصدر، وحافظ على مصطلحات الملف وترتيبه. إن كان شيء غير واضح في المصدر فقل ذلك بدل التخمين. ' +
-          'شكل الإخراج: JSON فيه title (عنوان الشرح) وscenes. كل مشهد = قسم أو فكرة من المحاضرة، وفيه section_label ("أولاً" ثم "ثانياً" ثم "ثالثاً"...) وtitle (اسم القسم كما في الملف) وboard: من 3 إلى 8 لوحات بترتيب تدريس المدرّس، تُكتب على الشاشة لوحة لوحة بينما يشرح. ' +
+          'شكل الإخراج: JSON فيه title (عنوان الشرح) وscenes. كل مشهد = قسم أو فكرة من المحاضرة، وفيه section_label ("أولاً" ثم "ثانياً" ثم "ثالثاً"...) وtitle (اسم القسم كما في الملف) وboard: من 5 إلى 10 لوحات بترتيب تدريس المدرّس، تُكتب على الشاشة لوحة لوحة بينما يشرح. ' +
           countRule + ' ' + groupRule + theoryRule + listRule + lenRule + ' ' + focusRule +
           'أنواع اللوحات (type): definition (تعريف)، info (معلومة)، warning (تنبيه أو عيوب أو أخطاء شائعة)، example (مثال أو فوائد أو نتائج)، note (ملاحظة)، summary (أهداف أو استخدامات أو خلاصة)، question (نص مسألة)، steps (خطوات حل)، flow (مخطط خطوات أو مراحل بأسهم من 3 إلى 6 عقد)، formula (قانون)، table (جدول)، fill (جدول ناقص يُكمَّل خلية خلية). نوّع اللوحات ولا تكرر نفس النوع في كل المشهد. ' +
           'كل لوحة: title عنوان قصير يتضمن العدد إن وُجد (مثل: استخدامات جداول الحياة (3 استخدامات))، وicon رمز تعبيري واحد مناسب، وbadge اختياري ("مهم" أو "مهم جداً" أو "مهم للامتحان") لما يتوقع أن يأتي في الامتحان، وsay (إجباري) ما يقوله المدرّس عند ظهور اللوحة من 30 إلى 80 كلمة. ' +
@@ -1555,7 +1581,7 @@ export default {
             throw firstErr;
           }
         }
-        const clean = (v) => String(v == null ? '' : v).replace(/[*#`]/g, '').trim();
+        const clean = (v) => fixTypos(String(v == null ? '' : v)).replace(/[*#`]/g, '').trim();
         result = result && typeof result === 'object' ? result : {};
         result.title = clean(result.title || 'شرح بالفيديو');
         result.language = 'ar';
@@ -1682,6 +1708,43 @@ export default {
           }
         } catch (_itemRepairErr) { /* the naming fallback below still keeps every line tied to its item */ }
 
+        // ---- v6.22: every list of 3+ items gets a memory trick right after it (the model often skips it). One batched call. ----
+        try {
+          const LISTY = ['definition', 'info', 'warning', 'example', 'summary', 'steps', 'flow'];
+          const needTrick = [];
+          rawScenes.forEach((sc, si) => {
+            const bd = sc && Array.isArray(sc.board) ? sc.board : [];
+            bd.forEach((blk, bi) => {
+              if (!blk || typeof blk !== 'object' || !LISTY.includes(String(blk.type || '').toLowerCase())) return;
+              const its = (Array.isArray(blk.items) ? blk.items : []).filter((it) => it && (it.label || it.text));
+              if (its.length < 3) return;
+              const nxt = bd[bi + 1];
+              if (nxt && String(nxt.type || '').toLowerCase() === 'note' && /حيلة|للحفظ/.test(String(nxt.title || ''))) return;
+              needTrick.push({ id: si + '_' + bi, bd, blk, title: cleanSayText(blk.title, 160), labels: its.map((it) => cleanSayText(it.label || it.text, 90)) });
+            });
+          });
+          const tb = needTrick.slice(0, 10);
+          if (tb.length) {
+            const tp =
+              'أنت أستاذ جامعي مصري. لكل قائمة أدناه اخترع حيلة حفظ قصيرة تساعد الطالب يحفظ عناصرها بالترتيب في الامتحان: جملة أو اختصار مبني على كلمة مميزة من كل عنصر بنفس ترتيبه (مثل «خطط بتكلفة لمسؤول التحليل» لمكونات: موازنات تخطيطية، تكاليف، مسؤولية، تحليل مالي). ' +
+              'text: الحيلة نفسها في سطر واحد (حتى 20 كلمة) وتكون كلماتها مأخوذة من عناصر القائمة ولا تخترع معنى جديدًا. say: ابدأ بنفس كلمات الحيلة حرفيًا كما في text ثم اشرح بالعامية في جملتين إزاي كل كلمة بتفكّرك بعنصر (حتى 40 كلمة). نص عادي بدون markdown. ' +
+              'أخرج JSON فقط: {"tricks":[{"id":"...","text":"...","say":"..."}]}.\n\n' +
+              tb.map((t) => 'id: ' + t.id + '\nعنوان القائمة: ' + t.title + '\nالعناصر بالترتيب: ' + t.labels.join(' | ')).join('\n\n');
+            const ft = await callGemini(env, [{ text: tp }], { maxOutputTokens: 8000, responseMimeType: 'application/json', responseSchema: MNEMONIC_SCHEMA, temperature: 0.5 });
+            const tById = {};
+            (ft && Array.isArray(ft.tricks) ? ft.tricks : []).forEach((z) => { if (z && z.id) tById[String(z.id)] = z; });
+            // insert from the back so earlier indexes stay valid
+            tb.slice().reverse().forEach((t) => {
+              const g = tById[t.id];
+              const tx = g ? cleanSayText(g.text, 160) : '';
+              const sy = g ? cleanSayText(g.say, 500) : '';
+              if (tx.length < 8 || sy.length < 12) return;
+              const at = t.bd.indexOf(t.blk);
+              if (at >= 0) t.bd.splice(at + 1, 0, { type: 'note', icon: '💡', title: 'حيلة للحفظ', text: tx, say: sy });
+            });
+          }
+        } catch (_trickErr) { /* a missing trick is not an error */ }
+
         result.scenes = rawScenes.slice(0, 30).map((x, i) => {
           x = x && typeof x === 'object' ? x : {};
           const title = clean(x.title || ('النقطة ' + (i + 1)));
@@ -1718,14 +1781,14 @@ export default {
           // spoken beats always match the on-screen events one to one (block start, then each item / table window) ----
           const BOARD_BOX = ['definition', 'info', 'warning', 'example', 'note', 'summary', 'question', 'steps', 'flow'];
           const bico = (v) => { const t = String(v == null ? '' : v).replace(/[\u0000-\u001f<>*#`\[\]]/g, '').trim(); const a = Array.from(t).slice(0, 3).join(''); return /[A-Za-z0-9\u0600-\u06FF]/.test(a) ? '' : a; };
-          const bk = (v, n) => String(v == null ? '' : v).replace(/¶/g, ' ').replace(/\[\[|\]\]/g, '').replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
-          const bkh = (v, n) => String(v == null ? '' : v).replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
+          const bk = (v, n) => fixTypos(String(v == null ? '' : v)).replace(/¶/g, ' ').replace(/\[\[|\]\]/g, '').replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
+          const bkh = (v, n) => fixTypos(String(v == null ? '' : v)).replace(/\*\*/g, '').replace(/[#`<>]/g, '').trim().slice(0, n || 600);
           const grid = (g, maxR, maxC) => (Array.isArray(g) ? g : []).slice(0, maxR).map((r) => (Array.isArray(r) ? r.slice(0, maxC).map((c) => bkh(c, 420)) : [])).filter((r) => r.length);
           let board = [];
           let boardNarration = '';
           if (Array.isArray(x.board) && x.board.length) {
             const parts = [];
-            board = x.board.slice(0, 11).map((b0) => {
+            board = x.board.slice(0, 14).map((b0) => {
               b0 = b0 && typeof b0 === 'object' ? b0 : {};
               let type = String(b0.type || 'info').toLowerCase();
               const blk = { type, ...(bico(b0.icon) ? { icon: bico(b0.icon) } : {}), title: bkh(b0.title, 160), badge: /جد/.test(String(b0.badge || '')) ? 'مهم جداً' : (/امتحان/.test(String(b0.badge || '')) ? 'مهم للامتحان' : (/مهم/.test(String(b0.badge || '')) ? 'مهم' : '')) };
@@ -1803,6 +1866,12 @@ export default {
               board = out;
             }
             board = placeAndFixMnemonics(board, bk);
+            board.forEach((b) => {
+              b.say = spokenMath(b.say);
+              if (b.say2) b.say2 = spokenMath(b.say2);
+              if (b.items) b.items.forEach((it) => { it.say = spokenMath(it.say); });
+              if (b.row_say) b.row_say = b.row_say.map(spokenMath);
+            });
             // rebuild beats after filtering so counts stay aligned
             const beats = [];
             board.forEach((b) => { beats.push(b.say); if (b.items && b.items.length) b.items.forEach((it) => beats.push(it.say)); else if (b.table && b.row_say && b.row_say.length) b.row_say.forEach((t) => beats.push(t)); else if (b.table || b.fill) beats.push(b.say2); });
