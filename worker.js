@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.30-teacher-board';
+const BUILD_VERSION = 'v6.32-keypool';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -269,19 +269,49 @@ function geminiKeys(env) {
   });
   return out;
 }
+let GEMINI_RR_COUNTER = Math.floor(Math.random() * 1000);
+// v6.32: ALL the keys behave like ONE big key.
+//  - healthy keys are used in rotation (the load is spread, no single key hits its per-minute limit first);
+//  - the moment a key answers 429/401/403 the SAME request moves to the next key (nothing is cut);
+//  - a limited key rests only as long as Google says (retryDelay), or ~20 min when it is the DAILY limit, instead of a blind minute;
+//  - if every key is resting but one frees up within 25 s, the request waits for it and tries again instead of failing.
 async function geminiFetch(env, url, init, canFailover) {
   const all = geminiKeys(env);
   if (!all.length) return fetch(url, init);
-  const now = Date.now();
-  let keys = canFailover === false ? [all[0]] : all.slice().sort((a, b) => ((GEMINI_KEY_COOLDOWN[a] || 0) > now ? 1 : 0) - ((GEMINI_KEY_COOLDOWN[b] || 0) > now ? 1 : 0));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let res = null;
-  for (let i = 0; i < keys.length; i++) {
-    res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] } });
-    if (res.ok || i === keys.length - 1) return res;
-    if ([429, 401, 403].includes(res.status)) {
-      GEMINI_KEY_COOLDOWN[keys[i]] = Date.now() + (res.status === 429 ? 60000 : 600000);
-      try { await res.text(); } catch (_) {}
-      continue;
+  for (let round = 0; round < 2; round++) {
+    const now = Date.now();
+    let keys;
+    if (canFailover === false) keys = [all[0]];
+    else {
+      const live = all.filter((k) => (GEMINI_KEY_COOLDOWN[k] || 0) <= now), cooled = all.filter((k) => (GEMINI_KEY_COOLDOWN[k] || 0) > now).sort((x, y) => GEMINI_KEY_COOLDOWN[x] - GEMINI_KEY_COOLDOWN[y]);
+      const r = live.length ? (GEMINI_RR_COUNTER++ % live.length) : 0;
+      keys = live.slice(r).concat(live.slice(0, r), cooled);
+    }
+    for (let i = 0; i < keys.length; i++) {
+      res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] } });
+      if (res.ok) return res;
+      if ([429, 401, 403].includes(res.status)) {
+        let cd = res.status === 429 ? 60000 : 600000;
+        try {
+          const t = await res.clone().text();
+          if (res.status === 429) {
+            const m = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(t);
+            if (/PerDay|per day|daily/i.test(t)) cd = 20 * 60000;
+            else if (m) cd = Math.min(60000, Math.ceil(parseFloat(m[1]) * 1000) + 500);
+          }
+        } catch (_) {}
+        GEMINI_KEY_COOLDOWN[keys[i]] = Date.now() + cd;
+        if (i < keys.length - 1) continue; // next key, same request
+      } else if (i < keys.length - 1 && res.status >= 500 && canFailover !== false && keys.length > 1 && i < 1) {
+        continue; // one retry on another key for a server-side hiccup
+      } else return res;
+    }
+    // every key said no (429 / auth). If one comes back within 25 s, wait for it once.
+    if (res && res.status === 429 && round === 0 && canFailover !== false) {
+      const soonest = Math.min.apply(null, all.map((k) => (GEMINI_KEY_COOLDOWN[k] || 0))) - Date.now();
+      if (soonest <= 25000) { await sleep(Math.max(300, soonest + 200)); continue; }
     }
     return res;
   }
@@ -1813,14 +1843,15 @@ const __handler = {
             });
             if (beats.length) jobs.push({ si, title: String(sc.title || ''), beats, screen });
           });
-          if (budgetLeft() > 8000) await withBudget(Promise.all(jobs.slice(0, 16).map(async (j) => {
+          const __queue = jobs.slice(0, 16);
+          const __runJob = async (j) => {
             try {
               const ep =
                 'أنت أستاذ جامعي مصري بتشرح بصوتك لطلبتك على سبورة. أمامك مشهد من محاضرة: «' + j.title + '». اكتب من جديد كلام المدرس (say) لكل مقطع من المقاطع المرقّمة أدناه، بالعامية المصرية الطبيعية.\n' +
                 'القواعد: (1) ابدأ كل بند باسمه كما هو مكتوب ولا تقل «البند ده» أو «النظام ده». (2) فسّر الصياغة الأكاديمية بكلام بسيط يفهمه طالب، وقل معنى كل مصطلح (مثل التكاليف الثابتة، السيولة) بجملة من الحياة اليومية. (3) أضف لكل بند رئيسي مثالًا مصريًا قصيرًا (جنيه، سعر، مرتب، محل، مصنع، بيت) دون أرقام غير موجودة في المصدر. (4) ممنوع قراءة المكتوب حرفيًا أو بتغيير كلمة؛ كلامك يزيد على المكتوب ويشرحه. (5) مقاطع type=block: مقدمة قصيرة (25 إلى 60 كلمة) تقول عن ماذا اللوحة، ولو اللوحة تعريف أكاديمي فاحكِ التعريف ثم قل «ببساطة…» وفسّره، ولو فيها «بالبلدي» فاحكِها كاملة بتشبيهها. بدون تعداد بنود اللوحة (تُحكى كل واحدة في مقطعها). (6) مقاطع item: من 30 إلى 60 كلمة لكل بند. (7) لا تضف معلومة أو رقمًا ليس في المصدر. (8) لا كلمات إنجليزية ولا رموز رياضية ولا markdown، والأرقام تُكتب كلامًا إن أمكن. (9) لا تكتب افتتاحًا ولا ختامًا للمشهد. (10) hl: لكل مقطع اكتب في hl أهم مصطلح أو رقم في المكتوب على السبورة لهذا المقطع (من كلمة إلى ثلاث كلمات منقولة حرفيًا كما هي مكتوبة في «المكتوب على السبورة»)؛ ولمقاطع block اكتب حتى ثلاث عبارات مفصولة بـ | ؛ وإن لم يوجد فاتركه فارغًا.\n\n' +
                 STYLE + '\nالمكتوب على السبورة بالترتيب:\n' + j.screen.join('\n') + '\n\nالمقاطع المطلوب كتابتها:\n' +
                 j.beats.map((b) => 'id: ' + b.id + ' | type=' + b.kind + ' | ' + b.title + (b.text ? ' — ' + b.text : '')).join('\n') +
-                '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 14000) +
+                '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 8000) +
                 '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
               const er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 });
               const byId = {};
@@ -1845,7 +1876,10 @@ const __handler = {
                 });
               });
             } catch (_one) { console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
-          })), budgetLeft());
+          };
+          // two at a time: many parallel big prompts used to hit the per-minute token limit of the keys (the app then showed Busy / Unavailable)
+          const __lane = async () => { while (__queue.length && budgetLeft() > 4000) { const j = __queue.shift(); await __runJob(j); } };
+          if (budgetLeft() > 8000) await withBudget(Promise.all([__lane(), __lane()]), budgetLeft());
         } catch (_enrichErr) { console.error('teacher pass failed:', String(_enrichErr && _enrichErr.message || _enrichErr).slice(0, 300)); }
         })();
 
