@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.35-colors';
+const BUILD_VERSION = 'v6.36-diag';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -1849,6 +1849,12 @@ const __handler = {
               out.push(mk(folk, t1, s1), mk(!folk, t2, s2));
               if (Array.isArray(b.items) && b.items.length) out[out.length - 1].items = b.items;
             });
+            out.forEach((b) => {
+              if (b && typeof b === 'object' && typeof b.text === 'string' && /^(?:ال)?(?:مفهوم|تعريف)/.test(String(b.title || '').replace(/^\W+/, ''))) {
+                const t2 = b.text.replace(/^\s*(?:ال)?(?:مفهوم|تعريف)[^:：\n]{0,70}[:：]\s*/, '');
+                if (t2.length >= 20) b.text = t2;
+              }
+            });
             sc.board = out;
           });
         } catch (_splitErr) { /* keep the board as the model wrote it */ }
@@ -1897,8 +1903,8 @@ const __handler = {
                 '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 8000) +
                 '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
               let er = null;
-              try { er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 }); }
-              catch (_e1) { if (budgetLeft() > 25000) er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 }); else throw _e1; }
+              try { er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 12000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5, ...(/gemini-2\.5/.test(String(GEMINI_MODEL)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }); }
+              catch (_e1) { if (budgetLeft() > 25000) er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 12000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5, ...(/gemini-2\.5/.test(String(GEMINI_MODEL)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }); else throw _e1; }
               __diag.teacher.ok++;
               const byId = {};
               (er && Array.isArray(er.beats) ? er.beats : []).forEach((z) => { if (z && z.id != null && typeof z.say === 'string') byId[String(z.id)] = z.say; });
@@ -1921,7 +1927,7 @@ const __handler = {
                   });
                 });
               });
-            } catch (_one) { __diag.teacher.failed++; __diag.teacher.err = String(_one && _one.message || _one).slice(0, 120); console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
+            } catch (_one) { __diag.teacher.failed++; __diag.teacher.err = String(_one && _one.message || _one).slice(0, 160); __diag.teacher.st = (_one && _one.status) || 'x'; console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
           };
           // two at a time: many parallel big prompts used to hit the per-minute token limit of the keys (the app then showed Busy / Unavailable)
           const __lane = async () => { while (__queue.length && (budgetLeft() > 4000 || (__diag.teacher.skipped += 0, false))) { const j = __queue.shift(); await __runJob(j); } };
