@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.33-deadline';
+const BUILD_VERSION = 'v6.34-fast-think';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -1012,6 +1012,9 @@ async function callGemini(env, parts, extraConfig) {
   const fallbackModel = (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT;
   let apiUrl = urlFor(GEMINI_MODEL), primaryErr = null;
   const config = Object.assign({ responseMimeType: 'application/json' }, extraConfig || {});
+  // v6.34: gemini-2.5 "thinks" for a long time before writing (this alone pushed the explainer past 200 s -> 504). For the explainer calls a small cap is enough.
+  if (config.fast) { if (/gemini-2\.5/i.test(String(GEMINI_MODEL)) && !config.thinkingConfig) config.thinkingConfig = { thinkingBudget: 512 }; }
+  delete config.fast;
   // Gemini 4 models (hydrogen / neon / carbon) ignore or reject sampling settings (400 when out of range) -> never send them to those
   if (/gemini-4/i.test(String(GEMINI_MODEL))) { delete config.temperature; delete config.topP; delete config.topK; }
   const requestBody = JSON.stringify({
@@ -1170,9 +1173,9 @@ export default {
           // v6.33: hard deadline. Without it a stuck call kept the app on "analysing…" for ever (the keep-alive blanks hide the stall)
           const res = await Promise.race([
             handleRequest(request, env),
-            new Promise((r) => setTimeout(() => r(null), 200000))
+            new Promise((r) => setTimeout(() => r(null), 270000))
           ]);
-          if (!res) { await w.write(enc.encode(JSON.stringify({ error: 'الـ AI اتأخر أكتر من اللازم (أكتر من 3 دقايق). التقدم المحفوظ آمن، اضغط «استكمال».', __justm_status: 504 }))); return; }
+          if (!res) { await w.write(enc.encode(JSON.stringify({ error: 'الـ AI اتأخر أكتر من اللازم (أكتر من 4 دقايق). التقدم المحفوظ آمن، اضغط «استكمال».', __justm_status: 504 }))); return; }
           let out = await res.text();
           if (res.status >= 400) {
             try { const o = JSON.parse(out); o.__justm_status = res.status; out = JSON.stringify(o); }
@@ -1557,7 +1560,7 @@ const __handler = {
         // v6.24: Cloudflare cuts a request after ~100 s (HTTP 524). The optional teacher/trick/repair passes share what is left of a 150 s budget
         // and are skipped, never waited for, once it is gone: the script from the first call is always kept.
         const __t0 = Date.now();
-        const budgetLeft = () => 150000 - (Date.now() - __t0);
+        const budgetLeft = () => 210000 - (Date.now() - __t0); // v6.34: 210 s total, the 270 s hard deadline stays above it
         const withBudget = (pr, ms) => Promise.race([pr.catch(() => null), new Promise((r) => setTimeout(() => r(null), Math.max(0, ms)))]);
         const text = String(body.text || '').trim().slice(0, 70000);
         const images = Array.isArray(body.images) ? body.images.slice(0, 12) : [];
@@ -1669,6 +1672,7 @@ const __handler = {
         try {
           result = await callGemini(env, parts, {
             maxOutputTokens: 48000,
+            fast: true,
             responseMimeType: 'application/json',
             responseSchema: BOARD_SCRIPT_SCHEMA,
             temperature: 0.2
@@ -1684,6 +1688,7 @@ const __handler = {
             }
             result = await callGemini(env, retryParts, {
               maxOutputTokens: 24000,
+              fast: true,
               responseMimeType: 'application/json',
               responseSchema: BOARD_SCRIPT_SCHEMA,
               temperature: 0.1
@@ -1859,7 +1864,7 @@ const __handler = {
                 j.beats.map((b) => 'id: ' + b.id + ' | type=' + b.kind + ' | ' + b.title + (b.text ? ' — ' + b.text : '')).join('\n') +
                 '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 8000) +
                 '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
-              const er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 });
+              const er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, fast: true, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 });
               const byId = {};
               (er && Array.isArray(er.beats) ? er.beats : []).forEach((z) => { if (z && z.id != null && typeof z.say === 'string') byId[String(z.id)] = z.say; });
               const hlById = {};
@@ -1912,7 +1917,7 @@ const __handler = {
               'text: الحيلة نفسها في سطر واحد (حتى 20 كلمة) وتكون كلماتها مأخوذة من عناصر القائمة ولا تخترع معنى جديدًا. say: ابدأ بنفس كلمات الحيلة حرفيًا كما في text ثم اشرح بالعامية في جملتين إزاي كل كلمة بتفكّرك بعنصر (حتى 40 كلمة). نص عادي بدون markdown. ' +
               'أخرج JSON فقط: {"tricks":[{"id":"...","text":"...","say":"..."}]}.\n\n' +
               tb.map((t) => 'id: ' + t.id + '\nعنوان القائمة: ' + t.title + '\nالعناصر بالترتيب: ' + t.labels.join(' | ')).join('\n\n');
-            const ft = await withBudget(callGemini(env, [{ text: tp }], { maxOutputTokens: 8000, responseMimeType: 'application/json', responseSchema: MNEMONIC_SCHEMA, temperature: 0.5 }), budgetLeft());
+            const ft = await withBudget(callGemini(env, [{ text: tp }], { maxOutputTokens: 8000, fast: true, responseMimeType: 'application/json', responseSchema: MNEMONIC_SCHEMA, temperature: 0.5 }), budgetLeft());
             const tById = {};
             (ft && Array.isArray(ft.tricks) ? ft.tricks : []).forEach((z) => { if (z && z.id) tById[String(z.id)] = z; });
             // insert from the back so earlier indexes stay valid
@@ -1957,7 +1962,7 @@ const __handler = {
               'ولا تقرأ المكتوب حرفيًا ولا تكرره، ولا تضف رقمًا أو معلومة مش موجودة في البند. حافظ على المصطلح العلمي بالفصحى. نص عادي بدون markdown ولا كلمات إنجليزية. ' +
               'أخرج JSON فقط: {"items":[{"id":"...","say":"..."}]}.\n\n' +
               ibatch.map((t) => 'id: ' + t.id + '\nالمشهد: ' + t.scene + '\nاللوحة: ' + t.block + '\nاسم البند: ' + t.label + '\nالمكتوب: ' + t.text).join('\n\n');
-            const fixedI = await withBudget(callGemini(env, [{ text: ip }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ITEM_SAY_SCHEMA, temperature: 0.4 }), budgetLeft());
+            const fixedI = await withBudget(callGemini(env, [{ text: ip }], { maxOutputTokens: 16000, fast: true, responseMimeType: 'application/json', responseSchema: ITEM_SAY_SCHEMA, temperature: 0.4 }), budgetLeft());
             const iById = {};
             (fixedI && Array.isArray(fixedI.items) ? fixedI.items : []).forEach((z) => { if (z && z.id && typeof z.say === 'string') iById[String(z.id)] = z.say; });
             ibatch.forEach((t) => { const got = cleanSayText(iById[t.id], 700); if (got.length >= 25) t.it.say = got; });
