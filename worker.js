@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.38-panel';
+const BUILD_VERSION = 'v6.39-helium';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -1062,13 +1062,17 @@ async function callGemini(env, parts, extraConfig) {
   let apiUrl = urlFor(GEMINI_MODEL), primaryErr = null;
   const config = Object.assign({ responseMimeType: 'application/json' }, extraConfig || {});
   // Gemini 4 models (hydrogen / neon / carbon) ignore or reject sampling settings (400 when out of range) -> never send them to those
-  if (/gemini-4/i.test(String(GEMINI_MODEL))) { delete config.temperature; delete config.topP; delete config.topK; }
+  const NEWGEN = /gemini-(4|helium|hydrogen|neon|carbon|argon)/i; // new-generation models ignore or reject sampling settings
+  if (NEWGEN.test(String(GEMINI_MODEL))) { delete config.temperature; delete config.topP; delete config.topK; }
+  // new-generation models think a lot by default ("high"): a low level keeps each call fast enough for the 3-minute limit
+  if (/gemini-(helium|hydrogen|neon|carbon)/i.test(String(GEMINI_MODEL)) && !config.thinkingConfig) config.thinkingConfig = { thinkingLevel: 'low' };
   const requestBody = JSON.stringify({
     contents: [{ role: 'user', parts }],
     generationConfig: config,
   });
   // the fallback model gets the same request without model-specific thinking settings
   const fbConfig = Object.assign({}, config); delete fbConfig.thinkingConfig;
+  if (NEWGEN.test(String(fallbackModel))) { delete fbConfig.temperature; delete fbConfig.topP; delete fbConfig.topK; }
   const fallbackBody = JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: fbConfig });
 
   // Gemini/edge 502/503/504/524 errors are often transient. Retry a small,
@@ -1076,6 +1080,7 @@ async function callGemini(env, parts, extraConfig) {
   // Do not retry permanent 4xx errors (except temporary rate limiting).
   let apiResponse = null;
   let lastTransientStatus = 0;
+  let useBody = requestBody, strippedOnce = false;
   const maxAttempts = 4; // 3 tries on the main model with growing waits, then 1 try on the fallback model
   const backoff = [1500, 4000, 0];
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1084,7 +1089,7 @@ async function callGemini(env, parts, extraConfig) {
       apiResponse = await geminiFetch(env, apiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: attempt === maxAttempts - 1 ? fallbackBody : requestBody,
+        body: attempt === maxAttempts - 1 ? fallbackBody : useBody,
       }, !/fileData|file_data|fileUri|file_uri/.test(String(requestBody)));
     } catch (networkError) {
       if (attempt + 1 >= maxAttempts) {
@@ -1095,6 +1100,11 @@ async function callGemini(env, parts, extraConfig) {
     }
     if (apiResponse.ok) break;
     lastTransientStatus = apiResponse.status;
+    if (apiResponse.status === 400 && !strippedOnce) {
+      // a setting this model does not accept (thinking level, sampling ...): retry at once without them instead of failing
+      let t400 = ''; try { t400 = await apiResponse.clone().text(); } catch (_) {}
+      if (/thinking|temperature|topP|topK|unsupported|not supported|unknown name|Invalid JSON payload/i.test(t400)) { strippedOnce = true; useBody = fallbackBody; gEv('🛠️', 'الموديل رفض إعدادات (400) — بعيد المحاولة بدونها'); attempt--; continue; }
+    }
     const retryable = [429, 500, 502, 503, 504, 524].includes(apiResponse.status);
     if (!retryable || attempt + 1 >= maxAttempts) break;
     // Consume body before retrying so the response connection can be released.
@@ -1527,7 +1537,7 @@ const __handler = {
         if (body.probe) {
           const all = geminiKeys(env);
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
-          const res = await Promise.all(all.map(async (k, i) => {
+          const probeOne = (async (k, i) => {
             let st = 0, tx = '';
             try {
               const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k }, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ok' }] }], generationConfig: { maxOutputTokens: 4 } }), signal: AbortSignal.timeout(20000) });
@@ -1538,8 +1548,12 @@ const __handler = {
             if (state === 'ok') { delete GEMINI_KEY_COOLDOWN[k]; delete GEMINI_KEY_WHY[k]; }
             else if (state === 'day') { GEMINI_KEY_COOLDOWN[k] = Date.now() + 20 * 60000; GEMINI_KEY_WHY[k] = 'day'; }
             else if (state === 'rate') { GEMINI_KEY_COOLDOWN[k] = Date.now() + 45000; GEMINI_KEY_WHY[k] = 'rate'; }
-            return { n: i + 1, tail: k.slice(-4), state, status: st, uses: GEMINI_KEY_USES[k] || 0 };
-          }));
+            let detail = '';
+            if (state !== 'ok') { try { detail = (JSON.parse(tx).error || {}).message || ''; } catch (_) { detail = String(tx || '').slice(0, 140); } detail = String(detail).slice(0, 140); }
+            return { n: i + 1, tail: k.slice(-4), state, status: st, detail, uses: GEMINI_KEY_USES[k] || 0 };
+          });
+          const res = [];
+          for (let b = 0; b < all.length; b += 4) res.push(...(await Promise.all(all.slice(b, b + 4).map((k, j) => probeOne(k, b + j)))));
           return jsonResponse({ build: BUILD_VERSION, model: GEMINI_MODEL, fallback: (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT, total: all.length, slots: 20, ready: res.filter((x) => x.state === 'ok').length, keys: res, probed: true, events: GEMINI_EVENTS.slice(-40) });
         }
         return jsonResponse({ build: BUILD_VERSION, model: GEMINI_MODEL, fallback: (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT, ...snap, probed: false, events: GEMINI_EVENTS.slice(-40) });
