@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.36-diag';
+const BUILD_VERSION = 'v6.38-panel';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -269,6 +269,23 @@ function geminiKeys(env) {
   });
   return out;
 }
+
+// v6.38: tiny in-memory event log + per-key usage, shown in the app's «التحديثات» panel (approximate: it lives in this Worker instance only)
+const GEMINI_EVENTS = [];
+let GEMINI_EV_SEQ = 0;
+const GEMINI_KEY_USES = {};
+const GEMINI_KEY_WHY = {};
+function gEv(icon, msg) { GEMINI_EVENTS.push({ q: ++GEMINI_EV_SEQ, t: Date.now(), i: icon, m: msg }); if (GEMINI_EVENTS.length > 300) GEMINI_EVENTS.splice(0, GEMINI_EVENTS.length - 300); }
+function keysSnapshot(env) {
+  const all = geminiKeys(env), now = Date.now();
+  return {
+    total: all.length, slots: 20, ready: all.filter((k) => (GEMINI_KEY_COOLDOWN[k] || 0) <= now).length,
+    keys: all.map((k, i) => {
+      const cd = GEMINI_KEY_COOLDOWN[k] || 0;
+      return { n: i + 1, tail: k.slice(-4), state: cd > now ? (GEMINI_KEY_WHY[k] || 'rate') : 'ok', cool_secs: cd > now ? Math.ceil((cd - now) / 1000) : 0, uses: GEMINI_KEY_USES[k] || 0 };
+    })
+  };
+}
 let GEMINI_RR_COUNTER = Math.floor(Math.random() * 1000);
 // v6.32: ALL the keys behave like ONE big key.
 //  - healthy keys are used in rotation (the load is spread, no single key hits its per-minute limit first);
@@ -292,7 +309,7 @@ async function geminiFetch(env, url, init, canFailover) {
     for (let i = 0; i < keys.length; i++) {
       // v6.33: a Gemini call that never answers must end (it used to hang forever once the proxy's 100 s cut was removed)
       res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] }, signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(150000) : undefined });
-      if (res.ok) return res;
+      if (res.ok) { GEMINI_KEY_USES[keys[i]] = (GEMINI_KEY_USES[keys[i]] || 0) + 1; return res; }
       if ([429, 401, 403].includes(res.status)) {
         let cd = res.status === 429 ? 60000 : 600000;
         try {
@@ -304,7 +321,9 @@ async function geminiFetch(env, url, init, canFailover) {
           }
         } catch (_) {}
         GEMINI_KEY_COOLDOWN[keys[i]] = Date.now() + cd;
-        if (i < keys.length - 1) continue; // next key, same request
+        GEMINI_KEY_WHY[keys[i]] = res.status === 429 ? (cd >= 20 * 60000 ? 'day' : 'rate') : 'auth';
+        gEv(res.status === 429 ? (cd >= 20 * 60000 ? '🔴' : '🟡') : '⛔', 'مفتاح #' + (all.indexOf(keys[i]) + 1) + ' ' + (res.status === 429 ? (cd >= 20 * 60000 ? 'خلصت حصته اليومية' : 'وصل حد الدقيقة (راحة ' + Math.round(cd / 1000) + ' ث)') : 'اترفض (' + res.status + ')'));
+        if (i < keys.length - 1) { gEv('🔁', 'انتقلت للمفتاح #' + (all.indexOf(keys[i + 1]) + 1)); continue; } // next key, same request
       } else if (i < keys.length - 1 && res.status >= 500 && canFailover !== false && keys.length > 1 && i < 1) {
         continue; // one retry on another key for a server-side hiccup
       } else return res;
@@ -312,7 +331,7 @@ async function geminiFetch(env, url, init, canFailover) {
     // every key said no (429 / auth). If one comes back within 25 s, wait for it once.
     if (res && res.status === 429 && round === 0 && canFailover !== false) {
       const soonest = Math.min.apply(null, all.map((k) => (GEMINI_KEY_COOLDOWN[k] || 0))) - Date.now();
-      if (soonest <= 25000) { await sleep(Math.max(300, soonest + 200)); continue; }
+      if (soonest <= 25000) { gEv('⏳', 'كل المفاتيح في راحة — مستني أقرب مفتاح ' + Math.ceil(Math.max(300, soonest) / 1000) + ' ث'); await sleep(Math.max(300, soonest + 200)); continue; }
     }
     return res;
   }
@@ -1300,7 +1319,7 @@ const __handler = {
         return jsonResponse({ videos: Array.isArray(list) ? list : [] });
       }
 
-      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'video_tts', 'video_voices', 'video_rewrite_scene', 'video_publish', 'video_unpublish', 'design_summary'];
+      const OWNER_ONLY_MODES = ['get_ai_log', 'get_banned', 'ban_user', 'unban_user', 'ai_status', 'video_env_check', 'video_start', 'video_poll', 'video_generate', 'course_level_summary', 'video_explain', 'keys_status', 'video_tts', 'video_voices', 'video_rewrite_scene', 'video_publish', 'video_unpublish', 'design_summary'];
       if (OWNER_ONLY_MODES.includes(mode)) {
         // FIX: these four used to run with no check at all. Now the Worker
         // verifies the caller's Firebase ID token itself and requires the
@@ -1503,6 +1522,28 @@ const __handler = {
 
       // ---- AI explainer video script ------------------------------
       // ---- owner-only: design a JustM-style study sheet from lecture text / photos ----
+      if (mode === 'keys_status') {
+        const snap = keysSnapshot(env);
+        if (body.probe) {
+          const all = geminiKeys(env);
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+          const res = await Promise.all(all.map(async (k, i) => {
+            let st = 0, tx = '';
+            try {
+              const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k }, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ok' }] }], generationConfig: { maxOutputTokens: 4 } }), signal: AbortSignal.timeout(20000) });
+              st = r.status; if (!r.ok) { try { tx = await r.text(); } catch (_) {} }
+            } catch (_) { st = 0; }
+            const day = /PerDay|per day|daily/i.test(tx);
+            const state = st === 200 ? 'ok' : (st === 429 ? (day ? 'day' : 'rate') : ((st === 401 || st === 403 || (st === 400 && /API key|API_KEY_INVALID/i.test(tx))) ? 'auth' : (st === 0 ? 'net' : 'err')));
+            if (state === 'ok') { delete GEMINI_KEY_COOLDOWN[k]; delete GEMINI_KEY_WHY[k]; }
+            else if (state === 'day') { GEMINI_KEY_COOLDOWN[k] = Date.now() + 20 * 60000; GEMINI_KEY_WHY[k] = 'day'; }
+            else if (state === 'rate') { GEMINI_KEY_COOLDOWN[k] = Date.now() + 45000; GEMINI_KEY_WHY[k] = 'rate'; }
+            return { n: i + 1, tail: k.slice(-4), state, status: st, uses: GEMINI_KEY_USES[k] || 0 };
+          }));
+          return jsonResponse({ build: BUILD_VERSION, model: GEMINI_MODEL, fallback: (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT, total: all.length, slots: 20, ready: res.filter((x) => x.state === 'ok').length, keys: res, probed: true, events: GEMINI_EVENTS.slice(-40) });
+        }
+        return jsonResponse({ build: BUILD_VERSION, model: GEMINI_MODEL, fallback: (env && env.GEMINI_FALLBACK_MODEL) || GEMINI_FALLBACK_MODEL_DEFAULT, ...snap, probed: false, events: GEMINI_EVENTS.slice(-40) });
+      }
       if (mode === 'ai_status') {
         let cached = null;
         try { if (env.QUIZ_KV && !body.force) cached = JSON.parse((await env.QUIZ_KV.get('ai_health')) || 'null'); } catch (_) {}
@@ -1591,7 +1632,10 @@ const __handler = {
         // and are skipped, never waited for, once it is gone: the script from the first call is always kept.
         const __t0 = Date.now();
         const __diag = { teacher: { jobs: 0, ok: 0, replaced: 0, failed: 0, skipped: 0, err: '' } };
-        const budgetLeft = () => 150000 - (Date.now() - __t0);
+        const __ev0 = GEMINI_EV_SEQ, __log = [];
+        const L = (icon, msg) => { __log.push({ q: 0, t: Date.now(), i: icon, m: msg }); };
+        L('🚀', 'بدأ الجزء ' + (parseInt(body.part_index, 10) || 1) + ' من ' + (parseInt(body.part_total, 10) || 1));
+        const budgetLeft = () => 125000 - (Date.now() - __t0); // everything must finish well before the 200 s hard deadline
         const withBudget = (pr, ms) => Promise.race([pr.catch(() => null), new Promise((r) => setTimeout(() => r(null), Math.max(0, ms)))]);
         const text = String(body.text || '').trim().slice(0, 70000);
         const images = Array.isArray(body.images) ? body.images.slice(0, 12) : [];
@@ -1700,6 +1744,7 @@ const __handler = {
         }
 
         let result;
+        L('🧠', 'بيكتب السيناريو (' + String(text || '').length + ' حرف' + (images.length ? ' + ' + images.length + ' صورة' : '') + ') بموديل ' + GEMINI_MODEL);
         try {
           result = await callGemini(env, parts, {
             maxOutputTokens: 48000,
@@ -1745,6 +1790,7 @@ const __handler = {
         };
 
         let rawScenes = Array.isArray(result.scenes) ? result.scenes : [];
+        L('✅', 'السيناريو جاهز: ' + rawScenes.length + ' مشهد (بعد ' + Math.round((Date.now() - __t0) / 1000) + ' ث)');
         if (!rawScenes.length) {
           const chunks = String(text || '').split(/(?<=[.!؟:])\s+/).filter(Boolean);
           const groups = [];
@@ -1904,8 +1950,8 @@ const __handler = {
                 '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
               let er = null;
               try { er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 12000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5, ...(/gemini-2\.5/.test(String(GEMINI_MODEL)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }); }
-              catch (_e1) { if (budgetLeft() > 25000) er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 12000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5, ...(/gemini-2\.5/.test(String(GEMINI_MODEL)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }); else throw _e1; }
-              __diag.teacher.ok++;
+              catch (_e1) { if (budgetLeft() > 45000 && ![429, 503].includes(_e1 && _e1.status)) er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 12000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5, ...(/gemini-2\.5/.test(String(GEMINI_MODEL)) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }); else throw _e1; }
+              __diag.teacher.ok++; L('👨‍🏫', 'المدرس شرح مشهد «' + String(j.title).slice(0, 28) + '»');
               const byId = {};
               (er && Array.isArray(er.beats) ? er.beats : []).forEach((z) => { if (z && z.id != null && typeof z.say === 'string') byId[String(z.id)] = z.say; });
               const hlById = {};
@@ -1927,7 +1973,7 @@ const __handler = {
                   });
                 });
               });
-            } catch (_one) { __diag.teacher.failed++; __diag.teacher.err = String(_one && _one.message || _one).slice(0, 160); __diag.teacher.st = (_one && _one.status) || 'x'; console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
+            } catch (_one) { __diag.teacher.failed++; L('⚠️', 'المدرس فشل في مشهد ' + (j.si + 1) + ' (status ' + ((_one && _one.status) || '؟') + ')'); __diag.teacher.err = String(_one && _one.message || _one).slice(0, 160); __diag.teacher.st = (_one && _one.status) || 'x'; console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
           };
           // two at a time: many parallel big prompts used to hit the per-minute token limit of the keys (the app then showed Busy / Unavailable)
           const __lane = async () => { while (__queue.length && (budgetLeft() > 4000 || (__diag.teacher.skipped += 0, false))) { const j = __queue.shift(); await __runJob(j); } };
@@ -1976,6 +2022,7 @@ const __handler = {
         })();
         await Promise.all([__pTeacher, __pTrick]); // independent of each other, so they run side by side
         result.diag = __diag;
+        if (__diag.teacher.skipped) L('⏭️', 'المدرس اتخطى ' + __diag.teacher.skipped + ' مشهد لضيق الوقت');
 
         // ---- v6.21: items whose spoken line is missing, or only re-reads the board word for word, get a real teacher's
         // explanation (one batched repair call). Without this the voice falls back to «label. text» read straight off the screen. ----
@@ -2200,14 +2247,16 @@ const __handler = {
           }, 502);
         }
         // v6.14: review pass (can be turned off with review:false from the client)
-        if (body.review !== false) {
+        if (body.review !== false && budgetLeft() > 15000) {
           try {
-            const rv = await reviewScenesAgainstSource(env, result.scenes, text);
-            result.scenes = rv.scenes;
-            result.review = { corrections_applied: rv.applied };
+            const rv = await withBudget(reviewScenesAgainstSource(env, result.scenes, text), Math.min(40000, budgetLeft()));
+            if (rv && rv.scenes) { result.scenes = rv.scenes; result.review = { corrections_applied: rv.applied }; L('🔎', 'المراجعة صلّحت ' + rv.applied + ' غلطة'); } else L('⏭️', 'المراجعة اتخطت (الوقت)');
           } catch (_) { /* the unreviewed script is still valid */ }
         }
         try { result.audit = auditBoardScenes(result.scenes, text); } catch (_) { result.audit = []; }
+        L('🏁', 'الجزء خلص في ' + Math.round((Date.now() - __t0) / 1000) + ' ث');
+        result.log = __log.concat(GEMINI_EVENTS.filter((e) => e.q > __ev0)).sort((a, b) => a.t - b.t).slice(-70).map((e) => ({ s: Math.round((e.t - __t0) / 100) / 10, i: e.i, m: e.m }));
+        result.keys = keysSnapshot(env);
         return jsonResponse(result);
       }
 
