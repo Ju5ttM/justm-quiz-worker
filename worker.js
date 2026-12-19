@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.32-keypool';
+const BUILD_VERSION = 'v6.33-deadline';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -290,7 +290,8 @@ async function geminiFetch(env, url, init, canFailover) {
       keys = live.slice(r).concat(live.slice(0, r), cooled);
     }
     for (let i = 0; i < keys.length; i++) {
-      res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] } });
+      // v6.33: a Gemini call that never answers must end (it used to hang forever once the proxy's 100 s cut was removed)
+      res = await fetch(url, { ...init, headers: { ...(init.headers || {}), 'x-goog-api-key': keys[i] }, signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(150000) : undefined });
       if (res.ok) return res;
       if ([429, 401, 403].includes(res.status)) {
         let cd = res.status === 429 ? 60000 : 600000;
@@ -1166,7 +1167,12 @@ export default {
       const ka = setInterval(() => { w.write(enc.encode(' ')).catch(() => {}); }, 12000);
       const job = (async () => {
         try {
-          const res = await handleRequest(request, env);
+          // v6.33: hard deadline. Without it a stuck call kept the app on "analysing…" for ever (the keep-alive blanks hide the stall)
+          const res = await Promise.race([
+            handleRequest(request, env),
+            new Promise((r) => setTimeout(() => r(null), 200000))
+          ]);
+          if (!res) { await w.write(enc.encode(JSON.stringify({ error: 'الـ AI اتأخر أكتر من اللازم (أكتر من 3 دقايق). التقدم المحفوظ آمن، اضغط «استكمال».', __justm_status: 504 }))); return; }
           let out = await res.text();
           if (res.status >= 400) {
             try { const o = JSON.parse(out); o.__justm_status = res.status; out = JSON.stringify(o); }
