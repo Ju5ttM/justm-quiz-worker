@@ -16,7 +16,7 @@
 //    isn't enabled, those calls will fail with an auth error.
 
 const ALLOWED_ORIGIN = 'https://justm.site';
-const BUILD_VERSION = 'v6.34-faster';
+const BUILD_VERSION = 'v6.35-colors';
 let GEMINI_MODEL = 'gemini-2.5-flash'; // override without editing code: add a Worker variable GEMINI_MODEL (e.g. gemini-4-hydrogen)
 const CACHE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
@@ -880,6 +880,36 @@ function autoHighlightItems(board) {
     });
   });
 }
+
+// v6.35: semantic highlight colours (legend like the PDF): blue = concepts/features, green = components/laws, yellow/orange = goals & steps, red = warnings.
+function colorizeBoard(board) {
+  const CYCLE = ['b', 'g', 'o', 'p', 'y'];
+  let li = 0;
+  const wrap = (str, col, mix) => {
+    let n = 0;
+    return String(str || '').replace(/\[\[(?![ybgpor]:)([^\]]{1,80})\]\]/g, (_, t) => '[[' + (mix ? ['b', 'g', 'y', 'o'][n++ % 4] : col) + ':' + t + ']]');
+  };
+  board.forEach((b) => {
+    if (!b || typeof b !== 'object') return;
+    const title = String(b.title || '').replace(/\[\[|\]\]/g, '');
+    let col = 'y', mix = false;
+    if (b.type === 'warning') col = 'r';
+    else if (b.type === 'formula') col = 'g';
+    else if (b.type === 'note') col = 'y';
+    else if (!(b.items && b.items.length >= 2) && b.type === 'definition') col = 'b';
+    else if (!(b.items && b.items.length >= 2) && b.type === 'info') mix = true;
+    else if (b.items && b.items.length >= 2) {
+      if (/خصائص|مميزات|صفات|سمات|مفهوم|تعريف/.test(title)) col = 'b';
+      else if (/مكونات|أنظمة|انظمة|عناصر|أنواع|انواع|فروع|تصنيف/.test(title)) col = 'g';
+      else if (/أهداف|اهداف|وظائف|فوائد/.test(title)) col = 'o';
+      else if (/خطوات|مراحل/.test(title)) col = 'b';
+      else col = CYCLE[li++ % CYCLE.length];
+    }
+    if (b.text) b.text = wrap(b.text, col, mix);
+    if (b.title) b.title = wrap(b.title, col, false);
+    (b.items || []).forEach((it) => { if (it.label) it.label = wrap(it.label, col, false); if (it.text) it.text = wrap(it.text, col, false); });
+  });
+}
 function placeAndFixMnemonics(board, bk) {
   const stem = (w) => (sigWords(w)[0] || String(w || '')).replace(/[\u064B-\u065F\u0670\u0640]/g, '').slice(0, 4);
   const isList = (b) => b && b.type !== 'note' && ((b.items && b.items.length >= 3) || (b.table && b.table.rows && b.table.rows.length >= 3));
@@ -1560,6 +1590,7 @@ const __handler = {
         // v6.24: Cloudflare cuts a request after ~100 s (HTTP 524). The optional teacher/trick/repair passes share what is left of a 150 s budget
         // and are skipped, never waited for, once it is gone: the script from the first call is always kept.
         const __t0 = Date.now();
+        const __diag = { teacher: { jobs: 0, ok: 0, replaced: 0, failed: 0, skipped: 0, err: '' } };
         const budgetLeft = () => 150000 - (Date.now() - __t0);
         const withBudget = (pr, ms) => Promise.race([pr.catch(() => null), new Promise((r) => setTimeout(() => r(null), Math.max(0, ms)))]);
         const text = String(body.text || '').trim().slice(0, 70000);
@@ -1855,6 +1886,7 @@ const __handler = {
             if (beats.length) jobs.push({ si, title: String(sc.title || ''), beats, screen });
           });
           const __queue = jobs.slice(0, 16);
+          __diag.teacher.jobs = __queue.length;
           const __runJob = async (j) => {
             try {
               const ep =
@@ -1864,7 +1896,10 @@ const __handler = {
                 j.beats.map((b) => 'id: ' + b.id + ' | type=' + b.kind + ' | ' + b.title + (b.text ? ' — ' + b.text : '')).join('\n') +
                 '\n\nمقتطف من المصدر للتحقق من المعلومات فقط:\n' + text.slice(0, 8000) +
                 '\n\nأخرج JSON فقط: {"beats":[{"id":"...","say":"..."}]} بنفس الأرقام id.';
-              const er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 });
+              let er = null;
+              try { er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 }); }
+              catch (_e1) { if (budgetLeft() > 25000) er = await callGemini(env, [{ text: ep }], { maxOutputTokens: 16000, responseMimeType: 'application/json', responseSchema: ENRICH_SCHEMA, temperature: 0.5 }); else throw _e1; }
+              __diag.teacher.ok++;
               const byId = {};
               (er && Array.isArray(er.beats) ? er.beats : []).forEach((z) => { if (z && z.id != null && typeof z.say === 'string') byId[String(z.id)] = z.say; });
               const hlById = {};
@@ -1872,7 +1907,7 @@ const __handler = {
               j.beats.forEach((b) => {
                 const got = cleanSayText(byId[b.id], 900);
                 const min = b.kind === 'item' ? 120 : 60;
-                if (got.length >= min && !sayCopiesBoard(b.title, b.text, got)) b.ref.say = got;
+                if (got.length >= min && !sayCopiesBoard(b.title, b.text, got)) { b.ref.say = got; __diag.teacher.replaced++; }
                 // yellow highlighter: wrap the model's key phrases in [[ ]] ONLY if they really occur in the written text/label
                 const phrases = String(hlById[b.id] || '').split('|').map((q) => q.replace(/\[\[|\]\]/g, '').trim()).filter((q) => q.length >= 3).slice(0, 3);
                 phrases.forEach((q) => {
@@ -1886,11 +1921,12 @@ const __handler = {
                   });
                 });
               });
-            } catch (_one) { console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
+            } catch (_one) { __diag.teacher.failed++; __diag.teacher.err = String(_one && _one.message || _one).slice(0, 120); console.error('teacher pass failed for scene ' + j.si + ':', String(_one && _one.message || _one).slice(0, 300)); }
           };
           // two at a time: many parallel big prompts used to hit the per-minute token limit of the keys (the app then showed Busy / Unavailable)
-          const __lane = async () => { while (__queue.length && budgetLeft() > 4000) { const j = __queue.shift(); await __runJob(j); } };
-          if (budgetLeft() > 8000) await withBudget(Promise.all([__lane(), __lane()]), budgetLeft());
+          const __lane = async () => { while (__queue.length && (budgetLeft() > 4000 || (__diag.teacher.skipped += 0, false))) { const j = __queue.shift(); await __runJob(j); } };
+          if (budgetLeft() > 8000) await withBudget(Promise.all([__lane(), __lane()]), budgetLeft()); else __diag.teacher.skipped = __queue.length;
+          __diag.teacher.skipped = Math.max(__diag.teacher.skipped, __queue.length);
         } catch (_enrichErr) { console.error('teacher pass failed:', String(_enrichErr && _enrichErr.message || _enrichErr).slice(0, 300)); }
         })();
 
@@ -1933,6 +1969,7 @@ const __handler = {
         } catch (_trickErr) { console.error('mnemonic repair failed:', String(_trickErr && _trickErr.message || _trickErr).slice(0, 300)); }
         })();
         await Promise.all([__pTeacher, __pTrick]); // independent of each other, so they run side by side
+        result.diag = __diag;
 
         // ---- v6.21: items whose spoken line is missing, or only re-reads the board word for word, get a real teacher's
         // explanation (one batched repair call). Without this the voice falls back to «label. text» read straight off the screen. ----
@@ -2052,7 +2089,8 @@ const __handler = {
               }
               // beats: block start, then (items | table window)
               blk.say = say || bk(blk.title || blk.text || blk.formula, 300) || 'ننتقل للنقطة التالية';
-              if (blk.type === 'note' && blk.text && !noteSayMatchesText(blk.text, blk.say)) blk.say = bk(readNoteAloud(blk.text), 500);
+              if (blk.type === 'note' && blk.text && /حيلة|للحفظ/.test(String(blk.title || ''))) blk.say = bk(readNoteAloud(blk.text), 500);
+              else if (blk.type === 'note' && blk.text && !noteSayMatchesText(blk.text, blk.say)) blk.say = bk(readNoteAloud(blk.text), 500);
               parts.push(blk.say);
               if (blk.items && blk.items.length) {
                 blk.items.forEach((it) => { it.say = it.say || bk((it.label ? it.label + ': ' : '') + (it.text || it.eq), 500); if (blk.items.length >= 2 && it.label) it.say = ensureNamed(it.label, it.say); parts.push(it.say); });
@@ -2091,6 +2129,7 @@ const __handler = {
             }
             board = placeAndFixMnemonics(board, bk);
             autoHighlightItems(board);
+            colorizeBoard(board);
             board.forEach((b) => {
               b.say = spokenMath(b.say);
               if (b.say2) b.say2 = spokenMath(b.say2);
